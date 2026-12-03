@@ -112,6 +112,17 @@ def main():
     try:
         while not monitor.abortRequested():
             manager.tick()
+            try:
+                playing = player.getPlayingFile() if player.isPlaying() else ''
+            except RuntimeError:
+                playing = ''
+            manager.buffer_reap(playing)
+            for kind, name, detail in manager.buffer_events():
+                if kind == 'ready':
+                    common.notify('%s buffered. Play it with "Stream with buffer".' % detail,
+                                  'Pre-buffer ready: %s' % name, 6000)
+                else:
+                    common.notify(detail, 'Pre-buffer failed: %s' % name, 8000)
             jobs = manager.snapshot()
 
             text = bar_text(jobs)

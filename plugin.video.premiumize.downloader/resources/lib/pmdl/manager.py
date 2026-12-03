@@ -6,7 +6,9 @@ import time
 import traceback
 import urllib.request
 
-from . import common, engine, sources, storage
+import xbmcvfs
+
+from . import bufstream, common, engine, sources, storage
 from .api import ApiError
 
 ORDER = {'downloading': 0, 'queued': 1, 'paused': 2, 'failed': 3, 'done': 4}
@@ -100,6 +102,10 @@ class Manager(object):
         self._chunks = {}           # job id -> most connections the service allows (0: no limit given)
         self._dirty = False
         self._saved_at = 0
+        self.buffers = {}           # session id -> bufstream.Session ("Stream with buffer")
+        for folder in self._buffer_folders():
+            if bufstream.remove_leftovers(folder):
+                common.log('removed old stream buffer files in %s' % folder)
         resume = common.setting_bool('resume_on_start')
         for job in self.jobs.values():
             if job['status'] in ('downloading', 'queued'):
@@ -166,6 +172,105 @@ class Manager(object):
             if job_id not in self.jobs:
                 return None
         return StreamSource(self, job_id)
+
+    # ------------------------------------------------------------- stream with buffer
+
+    @staticmethod
+    def _buffer_folders():
+        """Where buffer files may go: the download folder if it is there, else Kodi's temp folder."""
+        folders = []
+        root = common.setting('download_path')
+        if root and os.path.isdir(root):
+            folders.append(root)
+        temp = xbmcvfs.translatePath('special://temp/')
+        if temp and os.path.isdir(temp):
+            folders.append(temp)
+        return folders
+
+    def buffer_start(self, file_id, name, size, src_link=None, prefill=False):
+        """Open a "Stream with buffer" session.
+
+        It starts reading when the player asks; with ``prefill`` it starts at
+        once from the beginning of the file and fills the buffer before
+        playback (a pre-buffer). There is one buffer: a session for the same
+        file is reused (playing a pre-buffered file starts with a full lead),
+        one for another file replaces it.
+        """
+        with self.lock:
+            for sess in self.buffers.values():
+                if sess.file_id == file_id and not sess.closed:
+                    if prefill and not sess.started():
+                        sess.prefill = True
+                        sess.anchor(0)
+                    return {'sid': sess.id, 'capacity': sess.capacity, 'folder': sess.folder, 'reused': True}
+            old = [self.buffers.pop(sid) for sid in list(self.buffers)]
+        for sess in old:
+            sess.close()                        # one buffer: the new file replaces the old one
+        wanted = max(256, common.setting_int('stream_buffer_mb', 3584)) * engine.MB
+        folder, capacity, problems = None, 0, []
+        for candidate in self._buffer_folders():
+            problem = storage.check_writable(candidate)
+            if problem:
+                problems.append(problem)
+                continue
+            capacity = bufstream.capacity_for(wanted, storage.free_space(candidate),
+                                              storage.max_file_size(candidate))
+            if capacity:
+                folder = candidate
+                break
+            problems.append('Not enough free space on %s for the stream buffer (needs at least %s).' % (
+                candidate, common.human_gb(bufstream.MIN_CAPACITY + bufstream.SPACE_MARGIN)))
+        if folder is None:
+            raise engine.DownloadError(problems[0] if problems else 'No folder for the stream buffer.',
+                                       permanent=True)
+        connections = sources.connections_for(file_id)
+        sess = bufstream.Session(
+            file_id, name, size, folder, capacity,
+            link_fn=lambda refresh: sources.resolve(file_id, src_link),
+            connections=connections, service=sources.service_name(file_id),
+            max_buffer=max(32, common.setting_int('buffer_mb', 192)) * engine.MB,
+            log=lambda m: common.log('%s: %s' % (name, m)), prefill=prefill)
+        with self.lock:
+            self.buffers[sess.id] = sess
+        common.log('%s: %s (%s buffer in %s)' % ('pre-buffer' if prefill else 'stream with buffer', name,
+                                                common.human_gb(capacity), folder))
+        if prefill:
+            try:
+                sess.anchor(0)
+            except Exception:
+                with self.lock:
+                    self.buffers.pop(sess.id, None)
+                sess.close()
+                raise
+        return {'sid': sess.id, 'capacity': capacity, 'folder': folder, 'reused': False}
+
+    def buffer_session(self, sid):
+        return self.buffers.get(sid)
+
+    def buffer_reap(self, playing=''):
+        """Drop buffers nobody reads any more (playback stopped). A pre-buffer waits to be played."""
+        with self.lock:
+            idle = [sid for sid, sess in self.buffers.items()
+                    if not sess.prefill and '/buffered/%s/' % sid not in (playing or '')
+                    and sess.idle_for() > bufstream.IDLE_CLOSE]
+            gone = [self.buffers.pop(sid) for sid in idle]
+        for sess in gone:
+            sess.close()
+
+    def buffer_events(self):
+        """('ready' | 'failed', name, detail) for pre-buffers, each told once."""
+        out = []
+        with self.lock:
+            sessions = [s for s in self.buffers.values() if s.prefill and not s.announced]
+        for sess in sessions:
+            have, full = sess.filled()
+            if sess.error is not None:
+                sess.announced = True
+                out.append(('failed', sess.name, str(sess.error)))
+            elif full:
+                sess.announced = True
+                out.append(('ready', sess.name, common.human_gb(have)))
+        return out
 
     def link(self, job_id, refresh=False):
         cached = self._links.get(job_id)
@@ -373,6 +478,10 @@ class Manager(object):
     def shutdown(self, budget=3.0):
         """Stop every download quickly: Kodi kills services that take over ~5 s."""
         deadline = time.time() + budget
+        with self.lock:
+            old = [self.buffers.pop(sid) for sid in list(self.buffers)]
+        for sess in old:
+            sess.close(wait=0.5)
         with self.lock:
             runners = list(self.runners.values())
         for runner in runners:

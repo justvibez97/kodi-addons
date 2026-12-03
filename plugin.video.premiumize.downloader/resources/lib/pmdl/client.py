@@ -43,9 +43,9 @@ def jobs_by_id(wait=0.5):
         return {}
 
 
-def cmd(name, **args):
+def cmd(_command, **args):
     base, token = _endpoint()
-    body = json.dumps({'token': token, 'cmd': name, 'args': args}).encode('utf-8')
+    body = json.dumps({'token': token, 'cmd': _command, 'args': args}).encode('utf-8')
     req = urllib.request.Request(base + '/api/cmd', data=body, headers={'Content-Type': 'application/json'})
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
@@ -65,3 +65,8 @@ def cmd(name, **args):
 def stream_url(job_id, name):
     base, _token = _endpoint()
     return '%s/stream/%s/%s' % (base, urllib.parse.quote(job_id, safe=''), urllib.parse.quote(name))
+
+
+def buffer_url(sid, name):
+    base, _token = _endpoint()
+    return '%s/buffered/%s/%s' % (base, urllib.parse.quote(sid, safe=''), urllib.parse.quote(name))

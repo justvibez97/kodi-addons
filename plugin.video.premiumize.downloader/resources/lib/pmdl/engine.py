@@ -282,6 +282,232 @@ class NullSink(object):
         pass
 
 
+class RingBuffer(object):
+    """The buffer file of "Stream with buffer": nothing is kept.
+
+    Everything is written to a log that wraps around the file: log position
+    ``L`` lives at file offset ``L % capacity``, so the file never grows past
+    ``capacity`` bytes (kept under 4 GB, so FAT32 drives work). It grows from
+    empty (no pre-allocation), then wraps around and overwrites the oldest
+    data.
+
+    The log is made of *stretches*: runs of consecutive bytes of the cloud
+    file, one for each place the read-ahead started (the start or a
+    pre-buffer, then every far seek). Only the newest stretch is written
+    (through its :class:`RingWriter`, the engine's sink). Older stretches stay
+    readable until new data wraps around over them, so after a seek the data
+    read earlier (or pre-buffered) goes gradually, not all at once.
+
+    The writer waits while the buffer is full: it never overwrites the bytes
+    the player is about to read, nor ``keep_behind`` bytes behind it (small
+    rewinds come from the buffer). The server reports where the player reads
+    with :meth:`advance`; until it does (pre-buffering), the newest stretch
+    may fill the whole buffer.
+    """
+
+    def __init__(self, path, capacity, keep_behind=None):
+        self.path = path
+        self.capacity = int(capacity)
+        if keep_behind is None:
+            keep_behind = min(self.capacity // 8, 256 * MB)
+        self.keep_behind = min(int(keep_behind), self.capacity // 2)
+        self.cond = threading.Condition()
+        self.total = 0              # log bytes written so far
+        self.stretches = []         # [first byte, log position, length], oldest first
+        self.current = None         # the stretch being written
+        self.reader = None          # where the player reads (None: no player yet)
+        self.waiting = False        # the writer waits for the player (not a stall)
+        self.closed = False
+        self.f = open(path, 'w+b', buffering=0)
+
+    def new_writer(self, start):
+        """Start a new stretch at byte ``start``; older ones stay until overwritten."""
+        with self.cond:
+            stretch = [int(start), self.total, 0]
+            self.stretches.append(stretch)
+            self.current = stretch
+            self.waiting = False
+            self._prune()
+            self.cond.notify_all()
+        return RingWriter(self, stretch)
+
+    def _prune(self):
+        floor = self.total - self.capacity
+        self.stretches = [s for s in self.stretches if s is self.current or s[1] + s[2] > floor]
+
+    def _find(self, pos):
+        """(stretch, log position) of the newest intact copy of byte ``pos``, or (None, None)."""
+        floor = self.total - self.capacity
+        for s in reversed(self.stretches):
+            if s[0] <= pos < s[0] + s[2]:
+                log = s[1] + (pos - s[0])
+                return (s, log) if log >= floor else (None, None)
+        return None, None
+
+    def _limit(self):
+        """How far the log may go without overwriting what the player still needs."""
+        cur = self.current
+        if self.reader is not None:
+            s, log = self._find(self.reader)      # may be an older stretch: then that one is kept
+            if s is None and cur is not None and self.reader >= cur[0]:
+                s, log = cur, cur[1] + (self.reader - cur[0])   # just ahead of what is written
+            if s is not None:
+                return max(s[1], log - self.keep_behind) + self.capacity
+        floor = cur[1] if cur is not None else self.total
+        return floor + self.capacity
+
+    def advance(self, pos):
+        """The player reads at ``pos``."""
+        with self.cond:
+            pos = int(pos)
+            if pos != self.reader:
+                self.reader = pos
+                self.cond.notify_all()
+
+    def window(self):
+        """(first, end) of the intact bytes of the stretch being written; end is exclusive."""
+        with self.cond:
+            cur = self.current
+            if cur is None:
+                return 0, 0
+            end = cur[0] + cur[2]
+            first = cur[0] + max(0, self.total - self.capacity - cur[1])
+            return min(first, end), end
+
+    def stretch_at(self, pos):
+        """(first, end, is_current) of the intact stretch holding byte ``pos``, or None."""
+        with self.cond:
+            s, log = self._find(pos)
+            if s is None:
+                return None
+            first = s[0] + max(0, self.total - self.capacity - s[1])
+            return first, s[0] + s[2], s is self.current
+
+    def filled(self):
+        """Bytes of the newest stretch still in the buffer."""
+        first, end = self.window()
+        return end - first
+
+    def read(self, pos, n):
+        """Up to ``n`` bytes at ``pos`` if they are in the buffer, else None."""
+        with self.cond:
+            s, log = self._find(pos)
+            if s is None:
+                return None
+            n = min(n, s[0] + s[2] - pos)
+        out = []
+        try:
+            with open(self.path, 'rb') as f:
+                at, left = log, n
+                while left > 0:
+                    idx = at % self.capacity
+                    f.seek(idx)
+                    chunk = f.read(min(left, self.capacity - idx))
+                    if not chunk:
+                        break
+                    out.append(chunk)
+                    at += len(chunk)
+                    left -= len(chunk)
+        except (OSError, ValueError):
+            return None
+        with self.cond:
+            if log < self.total - self.capacity:
+                return None     # the writer wrapped over these bytes while we read them
+        return b''.join(out) or None
+
+    def close(self):
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+        try:
+            self.f.close()
+        except OSError:
+            pass
+
+
+class RingWriter(object):
+    """The engine's sink for one stretch of a :class:`RingBuffer`.
+
+    Once a newer stretch has started, writes from this one are dropped: its
+    download is being stopped and must not mix into the new data.
+    """
+
+    def __init__(self, ring, stretch, owns_ring=False):
+        self.ring = ring
+        self.stretch = stretch
+        self.path = ring.path
+        self.owns_ring = owns_ring
+
+    @property
+    def offset(self):
+        return self.stretch[0] + self.stretch[2]
+
+    @property
+    def waiting(self):
+        return self.ring.waiting and self.ring.current is self.stretch
+
+    def reset(self):
+        r = self.ring
+        with r.cond:
+            self.stretch[0], self.stretch[1], self.stretch[2] = 0, r.total, 0
+
+    def wait_room(self, n, stop=None):
+        r = self.ring
+        with r.cond:
+            while not r.closed and r.current is self.stretch and r.total + n > r._limit():
+                if stop is not None and stop.is_set():
+                    break
+                r.waiting = True
+                r.cond.wait(0.5)
+            if r.current is self.stretch:
+                r.waiting = False
+
+    def write(self, data):
+        r = self.ring
+        with r.cond:
+            if r.closed or r.current is not self.stretch:
+                return
+            view = memoryview(data)
+            while view:
+                idx = r.total % r.capacity
+                n = min(len(view), r.capacity - idx)
+                r.f.seek(idx)
+                part = view[:n]
+                while part:
+                    w = r.f.write(part)
+                    if not w:
+                        raise OSError(errno.EIO, 'write returned 0')
+                    part = part[w:]
+                r.total += n
+                self.stretch[2] += n
+                view = view[n:]
+            r._prune()
+            r.cond.notify_all()
+
+    def close(self):
+        if self.owns_ring:
+            self.ring.close()
+
+    # A ring with a single stretch, used on its own (tests).
+    def read(self, pos, n):
+        return self.ring.read(pos, n)
+
+    def advance(self, pos):
+        self.ring.advance(pos)
+
+    def low(self):
+        return self.ring.window()[0]
+
+
+def RingSink(path, capacity, start=0, keep_behind=None):
+    """A ring buffer with one stretch starting at ``start`` (its writer owns the file)."""
+    ring = RingBuffer(path, capacity, keep_behind)
+    writer = ring.new_writer(start)
+    writer.owns_ring = True
+    ring.reader = int(start)
+    return writer
+
+
 # --------------------------------------------------------------------------- engine
 
 
@@ -320,9 +546,12 @@ class Downloader(object):
 
     def __init__(self, url_provider, sink, size=None, connections=8,
                  max_buffer=192 * MB, stall_timeout=180, log=None, write_stall_timeout=90,
-                 max_rate=0, service='premiumize'):
+                 max_rate=0, service='premiumize', stream=False):
         self.url_provider = url_provider
         self.service = service      # who serves the file, for status notes
+        # Streaming: a player waits for the first unwritten byte, so start with
+        # small pieces and help the head piece as soon as it falls behind.
+        self.stream = stream
         self.sink = sink
         self.size = size
         self.connections = max(1, int(connections))
@@ -374,6 +603,11 @@ class Downloader(object):
         self._slow_since = None
         self._last_reconnect = 0.0
         self._last_status_log = 0.0
+        # A stream buffer (RingSink) makes the writer wait for the player.
+        self._sink_wait = getattr(sink, 'wait_room', None)
+
+    def _sink_waiting(self):
+        return bool(getattr(self.sink, 'waiting', False))
 
     # ------------------------------------------------------------ public
 
@@ -504,7 +738,7 @@ class Downloader(object):
         if self.sink.offset > size:
             self.sink.reset()
         self.written = self.frontier = self.start_offset = self.sink.offset
-        self.chunk = self._clamp_chunk(8 * MB)
+        self.chunk = self._clamp_chunk(2 * MB if self.stream else 8 * MB)
 
     def _fresh_url(self, refresh, failed_url=None):
         with self._url_lock:
@@ -561,6 +795,8 @@ class Downloader(object):
             with self.cond:
                 self.cond.wait(0.25)
             now = time.time()
+            if self._sink_waiting():
+                self._last_progress = now   # a full stream buffer waits for the player: not a stall
             if now - last_sample >= 0.5:
                 last_sample = now
                 self._sample(now)
@@ -626,7 +862,8 @@ class Downloader(object):
                          self._speed / MB, self._best_speed / MB, self._write_speed / MB, buffered // MB,
                          self.active, self.connections - self.retired, self.retrying, self.takeovers,
                          self.reconnects))
-        if self.max_rate or not self._best_speed or self._speed >= self._best_speed * 0.5:
+        if (self.max_rate or not self._best_speed or self._speed >= self._best_speed * 0.5
+                or self._sink_waiting()):
             self._slow_since = None
             return
         with self.cond:
@@ -686,6 +923,21 @@ class Downloader(object):
                 if seg.worker is None and seg.remaining > 0:
                     seg.assigned(wid)
                     return seg
+            # 1b. Streaming: the player waits on the head piece; if it crawls
+            #     while the others race ahead, take half of it now (or all of
+            #     it, once it is small).
+            if self.stream and self.segments:
+                head = self.segments[0]
+                lag = self._head_lags(head)
+                if lag == 'split':
+                    return self._split(head, wid)
+                if lag == 'take':
+                    old = head.worker
+                    head.assigned(wid)
+                    self.takeovers += 1
+                    self.log('connection %s took over the slow head %d-%d from connection %s' % (
+                        wid, head.recv, head.end, old))
+                    return head
             # 2. Fresh range from the unassigned part of the file.
             if self.frontier < self.size:
                 end = min(self.size, self.frontier + self.chunk)
@@ -706,13 +958,7 @@ class Downloader(object):
                     if seg.remaining >= 2 * self.min_split and (best is None or seg.remaining > best.remaining):
                         best = seg
             if best is not None:
-                mid = best.recv + best.remaining // 2
-                mid -= mid % (64 * 1024) if mid - best.recv > 64 * 1024 else 0
-                seg = Segment(mid, best.end)
-                seg.assigned(wid)
-                best.end = mid
-                self.segments.insert(self.segments.index(best) + 1, seg)
-                return seg
+                return self._split(best, wid)
             # 4. Nothing new to fetch: take over a piece whose connection has
             #    stalled, or a head piece crawling far behind the others (one
             #    slow connection must not freeze the whole download).
@@ -725,6 +971,29 @@ class Downloader(object):
                 self.log('connection %s took over %d-%d from connection %s' % (wid, victim.recv, victim.end, old))
                 return victim
             self.cond.wait(0.5)
+
+    def _split(self, best, wid):
+        """Give connection ``wid`` the second half of segment ``best`` (lock held)."""
+        mid = best.recv + best.remaining // 2
+        mid -= mid % (64 * 1024) if mid - best.recv > 64 * 1024 else 0
+        seg = Segment(mid, best.end)
+        seg.assigned(wid)
+        best.end = mid
+        self.segments.insert(self.segments.index(best) + 1, seg)
+        return seg
+
+    def _head_lags(self, head):
+        """Streaming: 'split' or 'take' when the head piece arrives far slower than the average connection."""
+        if head.worker is None or head.remaining <= 0:
+            return None
+        age = time.time() - head.since
+        per_conn = self._speed / max(1, self.active)
+        if age < 2.0 or per_conn <= 0:
+            return None
+        rate = (head.recv - head.recv_since) / age
+        if rate * 3 >= per_conn:
+            return None
+        return 'split' if head.remaining >= 2 * self.min_split else 'take'
 
     def _stalled_segment(self):
         now = time.time()
@@ -936,6 +1205,10 @@ class Downloader(object):
                 n = 0
                 try:
                     for data in chunks:
+                        if self._sink_wait is not None:
+                            self._sink_wait(len(data), self._stop)
+                            if self._stop.is_set():
+                                break
                         self._writing_since = time.time()
                         self.sink.write(data)
                         self._writing_since = None
@@ -973,6 +1246,10 @@ class Downloader(object):
                     raise DownloadError('Read failed: %s' % exc)
                 if not data:
                     raise DownloadError('Connection closed early')
+                if self._sink_wait is not None:
+                    self._sink_wait(len(data), self._stop)
+                    if self._stop.is_set():
+                        raise Stopped()
                 try:
                     self.sink.write(data)
                 except OSError as exc:

@@ -188,6 +188,8 @@ def file_context(entry, fid, path, job):
         ctx.append(('Play now (keeps downloading)', run(action='choose', pick='now', **params)))
         ctx.append(('Download', run(action='download', **params)))
     ctx.append(('Stream from cloud (no download)', run(action='choose', pick='stream', **params)))
+    ctx.append(('Stream with buffer (nothing kept)', run(action='choose', pick='buffer', **params)))
+    ctx.append(('Pre-buffer (fill the stream buffer now)', run(action='prebuffer', **params)))
     if job and job['status'] == 'downloading':
         ctx.append(('Download progress', run(action='progress', id=entry['id'])))
     ctx.append(('Speed test with this file', run(action='speedtest', id=entry['id'], name=entry['name'])))
@@ -723,7 +725,10 @@ def action_play():
                 if picked < 0:
                     return cancel_resolve()
                 choice = picked + 1
-            mode = {1: 'now', 2: 'download', 3: 'stream'}[choice]
+            mode = {1: 'now', 2: 'download', 3: 'stream', 4: 'buffer'}.get(choice, 'now')
+
+    if mode == 'buffer':
+        return play_buffered()
 
     try:
         if mode == 'stream':
@@ -748,7 +753,35 @@ def action_play():
             folder=folder_of())
 
 
-CHOICES = ['Play now (keeps downloading in the background)', 'Download only', 'Stream from cloud (no download)']
+def play_buffered():
+    """Stream through a rolling buffer file: reads ahead over several connections, keeps nothing."""
+    try:
+        it = item_for_args()
+        res = client.cmd('buffer_start', id=it['id'], name=it['name'], size=it['size'],
+                         src_link=it.get('src_link'))
+    except (ApiError, client.ServiceDown) as exc:
+        DIALOG.ok(common.NAME, str(exc))
+        return cancel_resolve()
+    subs = [s['link'] for s in it['subs'] if s.get('link')]
+    resolve(client.buffer_url(res['sid'], it['name']), it['name'], common.mime_for(it['name']), subs,
+            folder=folder_of())
+
+
+def action_prebuffer():
+    """Fill the stream buffer with the start of this file now, so playback starts with a full lead."""
+    name = ARGS.get('name') or ARGS['id']
+    try:
+        it = item_for_args()
+        res = client.cmd('buffer_start', id=it['id'], name=it['name'], size=it['size'],
+                         src_link=it.get('src_link'), prefill=True)
+    except (ApiError, client.ServiceDown) as exc:
+        return DIALOG.ok(common.NAME, str(exc))
+    common.notify('Filling up to %s. Then play it with "Stream with buffer". Pre-buffering another file '
+                  'replaces this one.' % common.human_gb(res['capacity']), 'Pre-buffering: %s' % short(name), 8000)
+
+
+CHOICES = ['Play now (keeps downloading in the background)', 'Download only', 'Stream from cloud (no download)',
+           'Stream with buffer (nothing kept)']
 
 
 def action_choose():
@@ -760,11 +793,11 @@ def action_choose():
         picked = DIALOG.select(name, CHOICES)
         if picked < 0:
             return
-        pick = ('now', 'download', 'stream')[picked]
+        pick = ('now', 'download', 'stream', 'buffer')[picked]
     if pick == 'download':
         return action_download()
-    if pick == 'stream':
-        return xbmc.executebuiltin('PlayMedia(%s)' % url(action='play', mode='stream', **params))
+    if pick in ('stream', 'buffer'):
+        return xbmc.executebuiltin('PlayMedia(%s)' % url(action='play', mode=pick, **params))
     try:
         it = item_for_args()
     except ApiError as exc:
@@ -1530,6 +1563,8 @@ def main():
             action_play()
         elif action == 'choose':
             action_choose()
+        elif action == 'prebuffer':
+            action_prebuffer()
         elif action == 'playjob':
             action_playjob()
         elif action == 'download':

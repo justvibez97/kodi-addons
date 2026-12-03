@@ -249,6 +249,21 @@
                             <option label="30303">1</option>
                             <option label="30304">2</option>
                             <option label="30305">3</option>
+                            <option label="30313">4</option>
+                        </options>
+                    </constraints>
+                    <control type="spinner" format="string"/>
+                </setting>
+                <setting id="stream_buffer_mb" type="integer" label="30314" help="30315">
+                    <level>0</level>
+                    <default>3584</default>
+                    <constraints>
+                        <options>
+                            <option label="30316">512</option>
+                            <option label="30317">1024</option>
+                            <option label="30318">2048</option>
+                            <option label="30319">3072</option>
+                            <option label="30320">3584</option>
                         </options>
                     </constraints>
                     <control type="spinner" format="string"/>

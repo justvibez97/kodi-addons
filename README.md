@@ -30,6 +30,10 @@ settings and downloads carry over.
 - **Watch right away:** *Play now* starts playback immediately while the download keeps going.
   Parts already on the drive play from the drive. Parts not downloaded yet (including seeking
   ahead) stream from the cloud.
+- **Stream with a big buffer, keep nothing:** *Stream with buffer* plays a video while reading
+  ahead over several connections into one buffer file (up to 3.5 GB, under FAT32's 4 GB limit),
+  reused as it plays and deleted when you stop. *Pre-buffer* fills that buffer with the start of a
+  file before you press play. Made for drives and devices that can't hold whole 20-85 GB files.
 - **Clear progress:** a progress bar in the top corner (speed, size, time left), a *Downloads*
   screen, and a live *Download progress* window. You get a notification when a download finishes.
 - **Plays like local media:** finished files play straight from the drive, with Kodi's own resume
@@ -73,6 +77,8 @@ settings and downloads carry over.
 | You want to… | Do this |
 | --- | --- |
 | Watch now, keep it afterwards | Select the video → **Play now** |
+| Watch without keeping it, buffered ahead | Select → **Stream with buffer (nothing kept)** |
+| Start a long video with a full buffer | Long-press → **Pre-buffer (fill the stream buffer now)**, wait for *Pre-buffer ready*, then **Stream with buffer** |
 | Download for later | Select → **Download only** (or long-press → *Download*) |
 | A whole season or folder | Long-press the folder → **Download whole folder** |
 | See progress | Corner progress bar, **Downloads**, or **Show download progress** |
@@ -82,9 +88,16 @@ settings and downloads carry over.
 | Delete a downloaded video | Long-press → **Delete from device and cloud**: it goes from both |
 | Delete a cloud folder or torrent | Long-press → **Delete from premiumize cloud** / **Delete torrent from Real-Debrid**: copies downloaded from it go too |
 
-Settings let you skip the question when selecting a video (always play now, always download, or
-always stream), and set what happens when a download finishes. They also cover connections,
-downloads running at once, subtitles, and resume-on-start.
+Settings let you skip the question when selecting a video (always play now, always download,
+always stream, or always stream with buffer), and set what happens when a download finishes. They
+also cover connections, downloads running at once, subtitles, resume-on-start, and the stream
+buffer size (512 MB to 3.5 GB).
+
+*Stream with buffer* keeps its buffer file in the download folder (or Kodi's temp folder). A look
+elsewhere in the file (a player reading an index at the end) comes straight from the cloud; a real
+seek moves the read-ahead there at once, and what was read before stays in the buffer until new data
+gradually replaces it. There is one buffer: pre-buffering or streaming another file replaces it. A
+pre-buffer is kept until it is played or Kodi closes.
 
 premiumize sign-in uses the API key. Code pairing (enter a code at premiumize.me/device) is built in
 but needs an OAuth client ID registered at premiumize.me/registerclient. Paste that ID in **Settings →
@@ -106,5 +119,6 @@ only delete whole torrents, not single files from one. Search looks in both serv
 (`test_engine.py`), a headless integration test of the service against a mock premiumize API
 (`test_service.py`, `mock_premiumize.py`, Kodi stand-ins in `kodistub/`), the same for Real-Debrid
 (`test_realdebrid.py`, `mock_realdebrid.py`: code sign-in, token refresh, menus, download, stream,
-delete), and a test-video generator (`gen_avi.py`). The mocks are only used when the
+delete), *Stream with buffer* and *Pre-buffer* (`test_bufstream.py`: ring buffer, back-pressure,
+seeks, both mocks), and a test-video generator (`gen_avi.py`). The mocks are only used when the
 `PMDL_API_BASE` / `PMDL_RD_BASE` environment variables are set, which normal installs never do.

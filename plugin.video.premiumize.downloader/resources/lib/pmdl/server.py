@@ -21,6 +21,14 @@ from . import common, engine
 
 BLOCK = 1024 * 1024
 SWITCH_BACK = 8 * 1024 * 1024
+# Stream with buffer: a read up to NEAR past the buffer waits for it; reading
+# REANCHOR_AFTER bytes outside it means the player really moved there.
+NEAR = 32 * 1024 * 1024
+REANCHOR_AFTER = 16 * 1024 * 1024
+BUFFER_WAIT = 30.0
+# Reads this close to the end of the file are usually a player looking at an
+# index (MKV cues, an MP4 header at the end): they don't move the read-ahead.
+TAIL = 64 * 1024 * 1024
 
 
 class _Server(ThreadingHTTPServer):
@@ -110,6 +118,9 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r'^/stream/([^/]+)/', path)
         if m:
             return self._stream(urllib.parse.unquote(m.group(1)), head)
+        m = re.match(r'^/buffered/([^/]+)/', path)
+        if m:
+            return self._stream_buffered(m.group(1), head)
         self._send_json({'error': 'not found'}, 404)
 
     def _command(self, cmd, args):
@@ -119,6 +130,9 @@ class Handler(BaseHTTPRequestHandler):
             return mgr.enqueue(args['items'], args['root'], start_id=args.get('start_id'))
         if cmd == 'start_now':
             return mgr.start_now(job_id)
+        if cmd == 'buffer_start':
+            return mgr.buffer_start(job_id, args['name'], int(args['size']), args.get('src_link'),
+                                    prefill=bool(args.get('prefill')))
         simple = {'pause': mgr.pause, 'resume': mgr.resume, 'cancel': mgr.cancel,
                   'delete_local': mgr.delete_local, 'forget': mgr.forget}
         if cmd in simple:
@@ -142,30 +156,35 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------- streaming
 
-    def _stream(self, job_id, head):
-        src = self.manager.stream_source(job_id)
-        if src is None:
-            return self._send_json({'error': 'unknown file'}, 404)
-        size = src.size
+    def _range(self, size):
+        """(start, end, partial) from the Range header, or None after answering 416."""
         start, end = 0, size - 1
         rng = self.headers.get('Range')
-        partial = False
-        if rng:
-            m = re.match(r'bytes=(\d*)-(\d*)', rng.strip())
-            if not m or (not m.group(1) and not m.group(2)):
-                return self._range_error(size)
-            if m.group(1):
-                start = int(m.group(1))
-                end = int(m.group(2)) if m.group(2) else size - 1
-            else:
-                start = max(0, size - int(m.group(2)))
-            end = min(end, size - 1)
-            if start > end or start >= size:
-                return self._range_error(size)
-            partial = True
+        if not rng:
+            return start, end, False
+        m = re.match(r'bytes=(\d*)-(\d*)', rng.strip())
+        if not m or (not m.group(1) and not m.group(2)):
+            self._range_error(size)
+            return None
+        if m.group(1):
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) else size - 1
+        else:
+            start = max(0, size - int(m.group(2)))
+        end = min(end, size - 1)
+        if start > end or start >= size:
+            self._range_error(size)
+            return None
+        return start, end, True
+
+    def _serve(self, label, name, size, head, pump):
+        rng = self._range(size)
+        if rng is None:
+            return
+        start, end, partial = rng
         try:
             self.send_response(206 if partial else 200)
-            self.send_header('Content-Type', common.mime_for(src.name))
+            self.send_header('Content-Type', common.mime_for(name))
             self.send_header('Accept-Ranges', 'bytes')
             self.send_header('Content-Length', str(end - start + 1))
             if partial:
@@ -176,15 +195,28 @@ class Handler(BaseHTTPRequestHandler):
             # No timeout while streaming: a paused player stops reading for as
             # long as it likes. Shutdown still ends it by closing the socket.
             self.connection.settimeout(None)
-            self._pump(src, start, end)
-        except _ClientGone:
-            pass
+            pump(start, end)
+        except (_ClientGone, engine.Stopped):
+            self.close_connection = True
         except (ConnectionError, OSError) as exc:
-            common.debug('stream %s ended: %s' % (job_id, exc))
+            common.debug('stream %s ended: %s' % (label, exc))
             self.close_connection = True
         except engine.DownloadError as exc:
-            common.log('stream %s failed: %s' % (job_id, exc))
+            common.log('stream %s failed: %s' % (label, exc))
             self.close_connection = True
+
+    def _stream(self, job_id, head):
+        src = self.manager.stream_source(job_id)
+        if src is None:
+            return self._send_json({'error': 'unknown file'}, 404)
+        self._serve(job_id, src.name, src.size, head, lambda start, end: self._pump(src, start, end))
+
+    def _stream_buffered(self, sid, head):
+        sess = self.manager.buffer_session(sid)
+        if sess is None or sess.closed:
+            return self._send_json({'error': 'this stream has ended'}, 404)
+        self._serve(sess.name, sess.name, sess.size, head,
+                    lambda start, end: self._pump_buffered(sess, start, end))
 
     def _range_error(self, size):
         self.send_response(416)
@@ -251,6 +283,78 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             if remote is not None:
                 remote.close()
+
+    def _pump_buffered(self, sess, pos, end):
+        """Serve ``pos..end`` for "Stream with buffer".
+
+        From the buffer when it has the bytes; wait when they are about to
+        arrive; otherwise straight from the cloud, and if the player keeps
+        reading out there, start the buffer over where it is.
+        """
+        remote = None
+        remote_from = None
+        moved_here = False      # this request moved the read-ahead: it is the player's position
+        waiting_since = None
+        old_run = 0             # bytes read in a row from an older stretch of the buffer
+        sess.reader_enter()
+        try:
+            while pos <= end:
+                if not sess.started():
+                    sess.anchor(pos)
+                    moved_here = True
+                if remote is None:
+                    data = sess.read(pos, min(BLOCK, end - pos + 1))
+                    if data:
+                        where = sess.stretch_at(pos)
+                        self._write(data)
+                        pos += len(data)
+                        sess.advance(pos)
+                        waiting_since = None
+                        if where is not None and not where[2]:
+                            # Data read earlier (a pre-buffer, or before a seek). If the
+                            # player stays here, read ahead from where that stretch ends.
+                            old_run += len(data)
+                            if (old_run >= REANCHOR_AFTER and where[1] < sess.size
+                                    and sess.anchored_at != where[1]):
+                                sess.anchor(where[1])
+                        else:
+                            old_run = 0
+                        continue
+                    low, high = sess.window()
+                    in_reach = low <= pos <= high + NEAR
+                    if in_reach and sess.running() and sess.error is None:
+                        # Just ahead of the buffer: it gets here in a moment.
+                        sess.advance(pos)
+                        now = time.time()
+                        waiting_since = waiting_since or now
+                        if now - waiting_since < BUFFER_WAIT:
+                            time.sleep(0.05)
+                            continue
+                    if pos < sess.size - TAIL and (not in_reach or not sess.running() or sess.error is not None):
+                        # A real seek (or a stuck read-ahead): read ahead from here now. The
+                        # first bytes come straight from the cloud until the buffer catches up.
+                        sess.anchor(pos)
+                        moved_here = True
+                    remote = _Remote(sess, pos, end)
+                    remote_from = pos
+                    waiting_since = None
+                data = remote.read(min(BLOCK, end - pos + 1))
+                self._write(data)
+                pos += len(data)
+                if moved_here:
+                    sess.advance(pos)
+                low, high = sess.window()
+                if low <= pos and high >= pos + SWITCH_BACK:
+                    remote.close()          # the buffer caught up: back to it
+                    remote = None
+                elif pos - remote_from >= REANCHOR_AFTER and not (low <= pos <= high + NEAR):
+                    sess.anchor(pos)        # the player stays out here: read ahead from here
+                    moved_here = True
+                    remote_from = pos
+        finally:
+            if remote is not None:
+                remote.close()
+            sess.reader_exit()
 
 
 class _Remote(object):

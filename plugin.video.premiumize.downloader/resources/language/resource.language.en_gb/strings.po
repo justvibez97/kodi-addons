@@ -168,6 +168,38 @@ msgctxt "#30312"
 msgid "Show non-video files in the cloud browser"
 msgstr ""
 
+msgctxt "#30313"
+msgid "Stream with buffer (nothing kept)"
+msgstr ""
+
+msgctxt "#30314"
+msgid "Stream buffer size"
+msgstr ""
+
+msgctxt "#30315"
+msgid "For \"Stream with buffer\": how much of the video is read ahead, over several connections, into a buffer file in the download folder (or Kodi's temp folder). The file is reused as it plays and deleted when you stop, so nothing is kept. It stays under 4 GB, so FAT32 drives work."
+msgstr ""
+
+msgctxt "#30316"
+msgid "512 MB"
+msgstr ""
+
+msgctxt "#30317"
+msgid "1 GB"
+msgstr ""
+
+msgctxt "#30318"
+msgid "2 GB"
+msgstr ""
+
+msgctxt "#30319"
+msgid "3 GB"
+msgstr ""
+
+msgctxt "#30320"
+msgid "3.5 GB"
+msgstr ""
+
 msgctxt "#30400"
 msgid "Advanced"
 msgstr ""
