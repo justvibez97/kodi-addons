@@ -103,9 +103,7 @@ class Manager(object):
         self._dirty = False
         self._saved_at = 0
         self.buffers = {}           # session id -> bufstream.Session ("Stream with buffer")
-        for folder in self._buffer_folders():
-            if bufstream.remove_leftovers(folder):
-                common.log('removed old stream buffer files in %s' % folder)
+        self._restore_buffers()
         resume = common.setting_bool('resume_on_start')
         for job in self.jobs.values():
             if job['status'] in ('downloading', 'queued'):
@@ -194,12 +192,43 @@ class Manager(object):
         return [s.snapshot() for s in sessions if not s.closed]
 
     def buffer_cancel(self, sid):
+        """Delete a stream buffer (from Downloads)."""
         with self.lock:
             sess = self.buffers.pop(sid, None)
         if sess is not None:
             sess.close()
-            common.log('pre-buffer cancelled: %s' % sess.name)
+            common.log('stream buffer deleted: %s' % sess.name)
         return sess is not None
+
+    def _new_buffer(self, file_id, name, size, folder, capacity, src_link=None, prefill=False, saved=None,
+                    files=1):
+        sess = bufstream.Session(
+            file_id, name, size, folder, capacity,
+            link_fn=lambda refresh: sources.resolve(file_id, src_link),
+            connections=sources.connections_for(file_id), service=sources.service_name(file_id),
+            max_buffer=max(32, common.setting_int('buffer_mb', 192)) * engine.MB,
+            log=lambda m: common.log('%s: %s' % (name, m)), prefill=prefill, saved=saved, files=files)
+        sess.src_link = src_link
+        return sess
+
+    def _restore_buffers(self):
+        """Bring back the buffer kept when Kodi last closed (or was killed); delete any other."""
+        found = []
+        for folder in self._buffer_folders():
+            found += [(rec, folder) for rec, _path in bufstream.saved_buffers(folder)]
+        found.sort(key=lambda x: x[0].get('saved') or 0, reverse=True)
+        for i, (rec, folder) in enumerate(found):
+            if i == 0:
+                try:
+                    sess = self._new_buffer(rec['file_id'], rec['name'], rec['size'], folder, rec['capacity'],
+                                            rec.get('src_link'), saved=rec)
+                    self.buffers[sess.id] = sess
+                    common.log('stream buffer kept from last time: %s (%s buffered from %s)' % (
+                        sess.name, common.human_gb(sess.filled()[0]), common.human_gb(sess.position())))
+                    continue
+                except Exception as exc:
+                    common.log('could not reopen the stream buffer of %s: %s' % (rec.get('name'), exc))
+            bufstream.discard(folder, str(rec['sid']))
 
     def buffer_start(self, file_id, name, size, src_link=None, prefill=False, meta=None):
         """Open a "Stream with buffer" session.
@@ -218,19 +247,20 @@ class Manager(object):
                     if prefill and not sess.started():
                         sess.prefill = True
                         sess.anchor(0)
-                    return {'sid': sess.id, 'capacity': sess.capacity, 'folder': sess.folder, 'reused': True}
+                    return {'sid': sess.id, 'capacity': sess.capacity, 'folder': sess.folder, 'reused': True,
+                            'kept': sess.kept, 'play_time': sess.play_time}
             old = [self.buffers.pop(sid) for sid in list(self.buffers)]
         for sess in old:
-            sess.close()                        # one buffer: the new file replaces the old one
+            sess.close(wait=5)                  # one buffer: the new file replaces the old one (its space too)
         wanted = max(256, common.setting_int('stream_buffer_mb', 3584)) * engine.MB
-        folder, capacity, problems = None, 0, []
+        folder, capacity, files, problems = None, 0, 1, []
         for candidate in self._buffer_folders():
             problem = storage.check_writable(candidate)
             if problem:
                 problems.append(problem)
                 continue
-            capacity = bufstream.capacity_for(wanted, storage.free_space(candidate),
-                                              storage.max_file_size(candidate))
+            capacity, files = bufstream.layout_for(wanted, storage.free_space(candidate),
+                                                   storage.max_file_size(candidate))
             if capacity:
                 folder = candidate
                 break
@@ -239,18 +269,13 @@ class Manager(object):
         if folder is None:
             raise engine.DownloadError(problems[0] if problems else 'No folder for the stream buffer.',
                                        permanent=True)
-        connections = sources.connections_for(file_id)
-        sess = bufstream.Session(
-            file_id, name, size, folder, capacity,
-            link_fn=lambda refresh: sources.resolve(file_id, src_link),
-            connections=connections, service=sources.service_name(file_id),
-            max_buffer=max(32, common.setting_int('buffer_mb', 192)) * engine.MB,
-            log=lambda m: common.log('%s: %s' % (name, m)), prefill=prefill)
+        sess = self._new_buffer(file_id, name, size, folder, capacity, src_link, prefill=prefill, files=files)
         sess.meta.update(meta or {})
         with self.lock:
             self.buffers[sess.id] = sess
-        common.log('%s: %s (%s buffer in %s)' % ('pre-buffer' if prefill else 'stream with buffer', name,
-                                                common.human_gb(capacity), folder))
+        common.log('%s: %s (%s buffer%s in %s)' % ('pre-buffer' if prefill else 'stream with buffer', name,
+                                                  common.human_gb(capacity),
+                                                  ' in %d files' % files if files > 1 else '', folder))
         if prefill:
             try:
                 sess.anchor(0)
@@ -264,14 +289,42 @@ class Manager(object):
     def buffer_session(self, sid):
         return self.buffers.get(sid)
 
-    def buffer_reap(self, playing=''):
-        """Drop buffers nobody reads any more (playback stopped). A pre-buffer waits to be played."""
+    def buffer_tick(self, playing='', play_time=None, total_time=None):
+        """Every second, from the service: follow playback, and look after buffers nobody plays.
+
+        When playback stops part-way the buffer is kept (near the end: dropped). A
+        buffer that is as full as it gets parks its read-ahead; one that stopped
+        before it was full (an error, or Kodi restarted) starts again a minute later.
+        """
         with self.lock:
-            idle = [sid for sid, sess in self.buffers.items()
-                    if not sess.prefill and '/buffered/%s/' % sid not in (playing or '')
-                    and sess.idle_for() > bufstream.IDLE_CLOSE]
-            gone = [self.buffers.pop(sid) for sid in idle]
-        for sess in gone:
+            items = list(self.buffers.items())
+        gone = []
+        for sid, sess in items:
+            if sess.closed:
+                continue
+            if '/buffered/%s/' % sid in (playing or ''):
+                sess.played(play_time, total_time)
+                continue
+            if sess.idle_for() <= bufstream.IDLE_STOP:
+                continue
+            if not sess.prefill and not sess.kept:
+                if sess.watched():
+                    gone.append(sid)
+                    continue
+                sess.keep()
+            try:
+                if sess.full():
+                    if not sess.parked:
+                        sess.park(True)
+                elif not sess.running() and sess.may_anchor(bufstream.RETRY_AFTER):
+                    sess.go_on()
+            except Exception as exc:
+                sess.error = exc if isinstance(exc, engine.DownloadError) else engine.DownloadError(str(exc))
+                common.log('%s: buffer read-ahead failed: %s' % (sess.name, exc))
+        with self.lock:
+            dropped = [self.buffers.pop(sid) for sid in gone if sid in self.buffers]
+        for sess in dropped:
+            common.log('%s: watched to the end; buffer deleted' % sess.name)
             sess.close()
 
     def buffer_events(self):
@@ -498,7 +551,13 @@ class Manager(object):
         with self.lock:
             old = [self.buffers.pop(sid) for sid in list(self.buffers)]
         for sess in old:
-            sess.close(wait=0.5)
+            try:
+                if not sess.prefill and sess.watched():
+                    sess.close(wait=0.5)
+                else:
+                    sess.suspend()      # kept for next time
+            except Exception as exc:
+                common.log('could not keep the stream buffer: %s' % exc)
         with self.lock:
             runners = list(self.runners.values())
         for runner in runners:

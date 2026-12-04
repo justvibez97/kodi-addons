@@ -48,6 +48,11 @@ def prebuffers(st):
     return [b for b in st.get('buffers') or [] if b.get('prefill')]
 
 
+def buffers(st):
+    """Every stream buffer (pre-buffered, playing, or kept from a stopped playback) from a status() reply."""
+    return list(st.get('buffers') or [])
+
+
 def cmd(_command, **args):
     base, token = _endpoint()
     body = json.dumps({'token': token, 'cmd': _command, 'args': args}).encode('utf-8')

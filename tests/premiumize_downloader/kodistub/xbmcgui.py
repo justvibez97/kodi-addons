@@ -3,6 +3,7 @@ NOTIFICATION_INFO, NOTIFICATION_WARNING, NOTIFICATION_ERROR = 'info', 'warning',
 _PROPS = {}
 YESNO, SELECT, INPUT = [], [], []     # queued answers for dialogs (tests)
 ASKED = []                          # (heading, text) of every yes/no dialog shown
+MENUS = []                          # options of every context menu shown
 
 
 class Window(object):
@@ -37,6 +38,11 @@ class Dialog(object):
         print('    [select dialog]', heading, '|', options)
         return SELECT.pop(0) if SELECT else -1
 
+    def contextmenu(self, options):
+        print('    [context menu]', options)
+        MENUS.append(list(options))
+        return SELECT.pop(0) if SELECT else -1
+
     def input(self, *a, **k):
         return INPUT.pop(0) if INPUT else ''
 
@@ -45,6 +51,13 @@ class Dialog(object):
 
 
 class _Tag(object):
+    def __init__(self, li=None):
+        self.li = li
+
+    def setResumePoint(self, time, totalTime=0.0):
+        if self.li is not None:
+            self.li.resume = (time, totalTime)
+
     def __getattr__(self, name):
         return lambda *a, **k: None
 
@@ -53,6 +66,7 @@ class ListItem(object):
     def __init__(self, label='', label2='', path='', offscreen=False):
         self.label, self.label2, self.path = label, label2, path
         self.context, self.props, self.subs = [], {}, []
+        self.resume = None
 
     def getLabel(self):
         return self.label
@@ -67,7 +81,7 @@ class ListItem(object):
         self.props[k] = v
 
     def getVideoInfoTag(self):
-        return _Tag()
+        return _Tag(self)
 
     def setInfo(self, *a):
         pass

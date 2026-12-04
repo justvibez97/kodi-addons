@@ -92,8 +92,8 @@ def root():
         waiting = len([j for j in jobs.values() if j['status'] in ('queued', 'paused', 'failed')])
         if waiting:
             summary = '%d waiting' % waiting
-    for b in client.prebuffers(st):
-        tag = 'pre-buffer ready' if b['full'] else 'pre-buffering %d%%' % (b['have'] * 100 // max(b['target'], 1))
+    for b in client.buffers(st):
+        tag = buffer_tag(b)[0]
         summary = '%s  ·  %s' % (summary, tag) if summary else tag
     if pm_ok:
         add(item('premiumize.me cloud', 'DefaultNetwork.png'), url(action='cloud'))
@@ -255,7 +255,7 @@ def file_context(entry, fid, path, job):
         ctx.append(('Play now (keeps downloading)', run(action='choose', pick='now', **params)))
         ctx.append(('Download', run(action='download', **params)))
     ctx.append(('Stream from cloud (no download)', run(action='choose', pick='stream', **params)))
-    ctx.append(('Stream with buffer (nothing kept)', run(action='choose', pick='buffer', **params)))
+    ctx.append(('Stream with buffer (video not saved)', run(action='choose', pick='buffer', **params)))
     ctx.append(('Pre-buffer (fill the stream buffer now)', run(action='prebuffer', **params)))
     if job and job['status'] == 'downloading':
         ctx.append(('Download progress', run(action='progress', id=entry['id'])))
@@ -311,6 +311,10 @@ def add_file(e, fid, path, jobs, ask, show_all, tag=''):
             # Ask before playback starts. A dialog opened while Kodi is already
             # starting playback can end up invisible (seen with Umbrestuary).
             add(li, url(action='choose', **params), folder=False)
+        elif not job and common.setting_int('click_action', 0) == 4:
+            # Always "Stream with buffer": through the same place, which asks whether to
+            # resume when this file's buffer was kept from an earlier playback.
+            add(li, url(action='choose', pick='buffer', **params), folder=False)
         else:
             li.setProperty('IsPlayable', 'true')
             add(li, url(action='play', **params), folder=False)
@@ -755,7 +759,7 @@ def folder_of(job=None):
     return path.rstrip('/').split('/')[-1] or None
 
 
-def resolve(path, name, mime=None, subs=None, folder=None):
+def resolve(path, name, mime=None, subs=None, folder=None, start=None, total=None):
     li = xbmcgui.ListItem(name, path=path, offscreen=True)
     common.play_meta(li, name, folder)
     if mime:
@@ -763,6 +767,16 @@ def resolve(path, name, mime=None, subs=None, folder=None):
         li.setContentLookup(False)
     if subs:
         li.setSubtitles(subs)
+    if start:
+        # Start playback there (seconds). Kodi resumes a resolved item from its resume point;
+        # StartOffset is the older way to say the same.
+        start, total = float(start), float(total or 0)
+        li.setProperty('StartOffset', '%.1f' % start)
+        try:
+            li.getVideoInfoTag().setResumePoint(start, total)
+        except AttributeError:   # Kodi 19
+            li.setProperty('ResumeTime', '%.1f' % start)
+            li.setProperty('TotalTime', '%.1f' % total)
     xbmcplugin.setResolvedUrl(HANDLE, True, li)
 
 
@@ -824,7 +838,7 @@ def action_play():
 
 
 def play_buffered():
-    """Stream through a rolling buffer file: reads ahead over several connections, keeps nothing."""
+    """Stream through a rolling buffer file: reads ahead over several connections; the video isn't saved."""
     try:
         it = item_for_args()
         res = client.cmd('buffer_start', id=it['id'], name=it['name'], size=it['size'],
@@ -834,7 +848,34 @@ def play_buffered():
         return cancel_resolve()
     subs = [s['link'] for s in it['subs'] if s.get('link')]
     resolve(client.buffer_url(res['sid'], it['name']), it['name'], common.mime_for(it['name']), subs,
-            folder=folder_of())
+            folder=folder_of(), start=ARGS.get('start'), total=ARGS.get('total'))
+
+
+def kept_buffer(file_id):
+    """This file's stream buffer, if one is kept from an earlier playback."""
+    try:
+        st = client.status(wait=2)
+    except client.ServiceDown:
+        return None
+    return next((b for b in client.buffers(st) if b['id'] == file_id and b.get('kept') and not b.get('playing')),
+                None)
+
+
+def ask_resume(file_id):
+    """(seconds to start at, length in seconds): where an earlier playback with a kept buffer stopped,
+    if the viewer wants that ((0, 0): from the beginning). None if they backed out."""
+    b = kept_buffer(file_id)
+    if not b or (b.get('play_time') or 0) < 10:
+        return 0, 0
+    picked = DIALOG.contextmenu(['Resume from %s' % clock(b['play_time']), 'Play from beginning'])
+    if picked < 0:
+        return None
+    return (int(b['play_time']), int(b.get('total_time') or 0)) if picked == 0 else (0, 0)
+
+
+def clock(sec):
+    sec = int(sec or 0)
+    return '%d:%02d:%02d' % (sec // 3600, (sec % 3600) // 60, sec % 60)
 
 
 def action_prebuffer():
@@ -846,13 +887,17 @@ def action_prebuffer():
                          src_link=it.get('src_link'), prefill=True, fid=ARGS.get('fid'), path=ARGS.get('path'))
     except (ApiError, client.ServiceDown) as exc:
         return DIALOG.ok(common.NAME, str(exc))
+    if res.get('kept'):
+        return common.notify('Its buffer is kept from where you stopped (%s); it fills on from there. '
+                             'Play it with "Stream with buffer".' % clock(res.get('play_time')),
+                             'Already buffered: %s' % short(name), 8000)
     common.notify('Filling up to %s; progress in Downloads. Then play it with "Stream with buffer". '
                   'Pre-buffering another file replaces this one.' % common.human_gb(res['capacity']),
                   'Pre-buffering: %s' % short(name), 8000)
 
 
 CHOICES = ['Play now (keeps downloading in the background)', 'Download only', 'Stream from cloud (no download)',
-           'Stream with buffer (nothing kept)', 'Pre-buffer (fill the stream buffer now)']
+           'Stream with buffer (video not saved)', 'Pre-buffer (fill the stream buffer now)']
 
 
 def action_choose():
@@ -869,7 +914,16 @@ def action_choose():
         return action_download()
     if pick == 'prebuffer':
         return action_prebuffer()
-    if pick in ('stream', 'buffer'):
+    if pick == 'buffer':
+        resume = ask_resume(params['id'])
+        if resume is None:
+            return
+        start, total = resume
+        # noresume: the question above is the only one (Kodi would otherwise ask again when it
+        # has its own resume point for this address).
+        return xbmc.executebuiltin('PlayMedia(%s,noresume)' % url(action='play', mode='buffer', start=start or None,
+                                                                  total=total or None, **params))
+    if pick == 'stream':
         return xbmc.executebuiltin('PlayMedia(%s)' % url(action='play', mode=pick, **params))
     try:
         it = item_for_args()
@@ -947,29 +1001,52 @@ def job_plot(job):
     return '[CR]'.join(lines)
 
 
-def prebuffer_entry(b):
-    """A pre-buffer in the Downloads list: select to play it, long-press to cancel."""
+def buffer_tag(b):
+    """(tag, colour) of a stream buffer, for Downloads and the main menu."""
     pct = b['have'] * 100 // max(b['target'], 1)
+    if b['prefill']:
+        if b['error']:
+            return 'pre-buffer failed', 'red'
+        if b['full']:
+            return 'pre-buffer ready', 'springgreen'
+        return 'pre-buffering %d%%' % pct, 'deepskyblue'
+    if b['playing']:
+        return 'streaming', 'deepskyblue'
+    if b['full']:
+        return 'buffer ready', 'springgreen'
     if b['error']:
-        tag, color = 'pre-buffer failed', 'red'
-    elif b['full']:
-        tag, color = 'pre-buffer ready', 'springgreen'
+        return 'buffer paused', 'orange'
+    return 'buffering %d%%' % pct, 'deepskyblue'
+
+
+def buffer_entry(b):
+    """The stream buffer in the Downloads list: select to play (or resume) with it, long-press to delete it."""
+    tag, color = buffer_tag(b)
+    have = common.human_gb(b['have'])
+    stopped = clock(b['play_time']) if b.get('kept') and b.get('play_time') else ''
+    if b['prefill']:
+        right = '%s of %s' % (have, common.human_gb(b['target']))
+        lines = [b['name'], right + ' in the stream buffer, from the start of the file']
+    elif b['playing']:
+        right = '%s buffered ahead' % common.human_gb(b['ahead'])
+        lines = [b['name'], right]
     else:
-        tag, color = 'pre-buffering %d%%' % pct, 'deepskyblue'
-    right = '%s of %s' % (common.human_gb(b['have']), common.human_gb(b['target']))
-    lines = [b['name'], right + ' in the stream buffer (nothing is kept after playback)']
+        right = 'stopped at %s' % stopped if stopped else have
+        lines = [b['name'], ('Stopped at %s. ' % stopped if stopped else '') +
+                 '%s buffered from there%s.' % (have, '' if b['full'] else ' of %s' % common.human_gb(b['target']))]
     if b['speed'] and not b['full']:
         lines.append(common.human_speed(b['speed']))
     if b['error']:
-        lines.append('[COLOR red]%s[/COLOR]' % b['error'])
-    lines.append('Select to play it with "Stream with buffer". The corner bar shows live progress. '
-                 'Pre-buffering another file replaces this one.')
+        lines.append('[COLOR %s]%s[/COLOR]' % ('red' if b['prefill'] else 'orange', b['error']))
+    lines.append('Select to play it with "Stream with buffer"%s. The buffer is kept until you stream or pre-buffer '
+                 'another video, delete it here (long-press), or watch this one to the end.' % (
+                     ' (you can resume where you stopped)' if stopped else ''))
     li = item('[COLOR %s][%s][/COLOR]  %s' % (color, tag, b['name']), 'DefaultVideo.png', right, '[CR]'.join(lines))
-    params = dict(id=b['id'], name=b['name'], size=b['size'], mode='buffer', **(b.get('meta') or {}))
-    li.addContextMenuItems([('Play with buffer', play_cmd(action='play', **params)),
-                            ('Cancel pre-buffer', run(action='buffer_cancel', sid=b['sid'], name=b['name']))])
-    li.setProperty('IsPlayable', 'true')
-    add(li, url(action='play', **params), folder=False)
+    params = dict(id=b['id'], name=b['name'], size=b['size'], **(b.get('meta') or {}))
+    remove = 'Cancel pre-buffer' if b['prefill'] else 'Delete buffer'
+    li.addContextMenuItems([('Play with buffer', run(action='choose', pick='buffer', **params)),
+                            (remove, run(action='buffer_cancel', sid=b['sid'], name=b['name'], what=remove))])
+    add(li, url(action='choose', pick='buffer', **params), folder=False)
 
 
 def action_buffer_cancel():
@@ -977,7 +1054,8 @@ def action_buffer_cancel():
         client.cmd('buffer_cancel', sid=ARGS['sid'])
     except client.ServiceDown as exc:
         return DIALOG.ok(common.NAME, str(exc))
-    common.notify(short(ARGS.get('name') or ''), 'Pre-buffer cancelled', 3000)
+    done = 'Pre-buffer cancelled' if ARGS.get('what', 'Cancel pre-buffer') == 'Cancel pre-buffer' else 'Buffer deleted'
+    common.notify(short(ARGS.get('name') or ''), done, 3000)
     xbmc.executebuiltin('Container.Refresh')
 
 
@@ -987,9 +1065,9 @@ def downloads():
     except client.ServiceDown as exc:
         return fail_listing(str(exc))
     jobs = st['jobs']
-    pre = client.prebuffers(st)
+    pre = client.buffers(st)
     for b in pre:
-        prebuffer_entry(b)
+        buffer_entry(b)
     active = [j for j in jobs if j['status'] == 'downloading']
     if active:
         add(item('[B]Show download progress[/B]', 'DefaultAddonService.png'), url(action='progress'), folder=False)

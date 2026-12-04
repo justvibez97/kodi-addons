@@ -30,10 +30,12 @@ settings and downloads carry over.
 - **Watch right away:** *Play now* starts playback immediately while the download keeps going.
   Parts already on the drive play from the drive. Parts not downloaded yet (including seeking
   ahead) stream from the cloud.
-- **Stream with a big buffer, keep nothing:** *Stream with buffer* plays a video while reading
-  ahead over several connections into one buffer file (up to 3.5 GB, under FAT32's 4 GB limit),
-  reused as it plays and deleted when you stop. *Pre-buffer* fills that buffer with the start of a
-  file before you press play. Made for drives and devices that can't hold whole 20-85 GB files.
+- **Stream with a big buffer, without saving the video:** *Stream with buffer* plays a video while
+  reading ahead over several connections into one buffer file (up to 3.5 GB, under FAT32's 4 GB
+  limit; 7, 10.5 or 14 GB use 2, 3 or 4 such files), reused as it plays. Stop part-way and the buffer is kept, filled on from where you stopped,
+  even after Kodi restarts; play it again to resume with a full buffer. *Pre-buffer* fills that buffer
+  with the start of a file before you press play. Made for drives and devices that can't hold whole
+  20-85 GB files.
 - **Clear progress:** a progress bar in the top corner (speed, size, time left), a *Downloads*
   screen, and a live *Download progress* window. You get a notification when a download finishes.
 - **Plays like local media:** finished files play straight from the drive, with Kodi's own resume
@@ -77,8 +79,9 @@ settings and downloads carry over.
 | You want to… | Do this |
 | --- | --- |
 | Watch now, keep it afterwards | Select the video → **Play now** |
-| Watch without keeping it, buffered ahead | Select → **Stream with buffer (nothing kept)** |
+| Watch without keeping it, buffered ahead | Select → **Stream with buffer (video not saved)**; pause (or bring up the controls) to see how much is buffered ahead |
 | Start a long video with a full buffer | Select (or long-press) → **Pre-buffer (fill the stream buffer now)**; follow it in the corner bar or at the top of **Downloads**, then select it there (or **Stream with buffer**) to play |
+| Go on with a buffered video later | Just stop. Its buffer stays (top of **Downloads**: *stopped at …*); select it there, or **Stream with buffer** again → **Resume from …** |
 | Switch Kodi's refresh-rate matching off or on | Main menu → **Adjust refresh rate** (one click; off for a display that goes black with 24 Hz HDR) |
 | Download for later | Select → **Download only** (or long-press → *Download*) |
 | A whole season or folder | Long-press the folder → **Download whole folder** |
@@ -92,13 +95,17 @@ settings and downloads carry over.
 Settings let you skip the question when selecting a video (always play now, always download,
 always stream, or always stream with buffer), and set what happens when a download finishes. They
 also cover connections, downloads running at once, subtitles, resume-on-start, and the stream
-buffer size (512 MB to 3.5 GB).
+buffer size (512 MB to 14 GB; above 3.5 GB it takes that much space on the drive, a pre-buffer takes
+longer, and data from before a seek stays around longer).
 
-*Stream with buffer* keeps its buffer file in the download folder (or Kodi's temp folder). A look
-elsewhere in the file (a player reading an index at the end) comes straight from the cloud; a real
-seek moves the read-ahead there at once, and what was read before stays in the buffer until new data
-gradually replaces it. There is one buffer: pre-buffering or streaming another file replaces it. A
-pre-buffer is kept until it is played or Kodi closes.
+*Stream with buffer* keeps its buffer file in the download folder (or Kodi's temp folder), as a hidden
+`.debrid-stream-….buf` file with a small `.json` index next to it. A look elsewhere in the file (a
+player reading an index at the end) comes straight from the cloud; a real seek moves the read-ahead
+there at once, and what was read before stays in the buffer until new data gradually replaces it.
+There is one buffer: pre-buffering or streaming another file replaces it. It is also deleted when you
+delete it in **Downloads** or stop within the last 10% of the video. Once the buffer is full, the
+read-ahead stops and lets go of its connections. Kodi's own seek bar only shows Kodi's small memory
+cache, so the add-on shows the buffer in the corner while paused instead.
 
 premiumize sign-in uses the API key. Code pairing (enter a code at premiumize.me/device) is built in
 but needs an OAuth client ID registered at premiumize.me/registerclient. Paste that ID in **Settings →

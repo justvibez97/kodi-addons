@@ -14,6 +14,8 @@ from pmdl.manager import Manager  # noqa: E402
 from pmdl.server import LocalServer  # noqa: E402
 
 DOWNLOADS_PATH = common.PLUGIN + '?action=downloads'
+# Paused, or the player's controls / seek bar are up: the moments a viewer looks at how much is buffered.
+PAUSED_OR_OSD = 'Player.Paused | Window.IsVisible(videoosd) | Window.IsVisible(seekbar)'
 
 
 def _token():
@@ -47,15 +49,42 @@ class ProgressBar(object):
 
 
 def prebuffer_text(buffers):
-    """The corner bar for a pre-buffer that is still filling, or None."""
-    filling = [b for b in buffers if b['prefill'] and not b['full'] and not b['error']]
+    """The corner bar for a pre-buffer, or a buffer kept from a stopped playback, that is filling; or None."""
+    filling = [b for b in buffers if (b['prefill'] or b.get('kept')) and not b['full'] and not b['error']
+               and not b.get('parked') and not b.get('playing')]
     if not filling:
         return None
     b = filling[0]
     pct = b['have'] * 100.0 / max(b['target'], 1)
-    heading = 'Pre-buffering  ·  %s' % common.human_speed(b['speed'])
+    heading = '%s  ·  %s' % ('Pre-buffering' if b['prefill'] else 'Filling buffer', common.human_speed(b['speed']))
     detail = '%s  ·  %s of %s' % (b['name'], common.human_gb(b['have']), common.human_gb(b['target']))
     return pct, heading, detail
+
+
+def ahead_text(b):
+    """The corner bar while a buffered video is paused (or its controls are up): how much is buffered ahead."""
+    ahead = b.get('ahead') or 0
+    heading = 'Buffered ahead'
+    if ahead and b.get('total_time') and b.get('size'):
+        minutes = ahead * b['total_time'] / float(b['size']) / 60.0
+        heading += '  ·  about %s' % (('%d min' % max(1, round(minutes))) if minutes < 90 else
+                                      '%d h %02d min' % (minutes // 60, minutes % 60))
+    if b.get('error'):
+        state = 'read-ahead stopped: %s' % b['error']
+    elif b['full']:
+        state = 'buffer full'
+    elif b.get('speed'):
+        state = 'filling at %s' % common.human_speed(b['speed'])
+    else:
+        state = 'catching up' if not ahead else 'filling'
+    detail = '%s  ·  %s' % (common.human_gb(ahead), state)
+    pct = ahead * 100.0 / max(b.get('capacity') or 1, 1)
+    return pct, heading, detail
+
+
+def playing_buffer(buffers, playing):
+    """The buffer behind the video playing now, or None."""
+    return next((b for b in buffers if '/buffered/%s/' % b['sid'] in (playing or '')), None)
 
 
 def bar_text(jobs, buffers=()):
@@ -83,7 +112,7 @@ def bar_text(jobs, buffers=()):
     if extra:
         detail += '  (+%d more)' % extra
     if prebuffer_text(buffers):
-        detail += '  (+ pre-buffer)'
+        detail += '  (+ buffer)'
     return pct, heading, detail
 
 
@@ -126,11 +155,15 @@ def main():
     try:
         while not monitor.abortRequested():
             manager.tick()
+            playing, play_time, total_time = '', None, None
             try:
-                playing = player.getPlayingFile() if player.isPlaying() else ''
+                if player.isPlaying():
+                    playing = player.getPlayingFile()
+                    if '/buffered/' in playing:
+                        play_time, total_time = player.getTime(), player.getTotalTime()
             except RuntimeError:
-                playing = ''
-            manager.buffer_reap(playing)
+                pass                    # between two files
+            manager.buffer_tick(playing, play_time, total_time)
             for kind, name, detail in manager.buffer_events():
                 if kind == 'ready':
                     common.notify('%s buffered. Play it with "Stream with buffer".' % detail,
@@ -143,6 +176,9 @@ def main():
             text = bar_text(jobs, buffers)
             show_bar = (text is not None and common.setting_bool('progress_bg') and
                         (common.setting_bool('progress_bg_playback') or not player.isPlayingVideo()))
+            current = playing_buffer(buffers, playing)
+            if current is not None and xbmc.getCondVisibility(PAUSED_OR_OSD):
+                text, show_bar = ahead_text(current), True     # in place of the seek bar's own (tiny) cache
             if show_bar:
                 bar.show(*text)
             else:
@@ -156,7 +192,7 @@ def main():
             # refresh re-runs the plugin, and Kodi shows its busy spinner meanwhile.
             # Live numbers are in the progress bar and the progress window.
             sig = tuple((j['id'], j['status']) for j in jobs) + tuple(
-                (b['sid'], b['prefill'], b['full'], bool(b['error'])) for b in buffers)
+                (b['sid'], b['prefill'], b['kept'], b['playing'], b['full'], bool(b['error'])) for b in buffers)
             if sig != last_sig and last_sig is not None and viewing_downloads():
                 xbmc.executebuiltin('Container.Refresh')
             last_sig = sig

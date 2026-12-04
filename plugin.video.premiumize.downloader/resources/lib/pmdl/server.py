@@ -17,7 +17,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import common, engine
+from . import bufstream, common, engine
 
 BLOCK = 1024 * 1024
 SWITCH_BACK = 8 * 1024 * 1024
@@ -313,16 +313,12 @@ class Handler(BaseHTTPRequestHandler):
                         self._write(data)
                         pos += len(data)
                         sess.advance(pos)
+                        sess.kept = False       # playing what was kept: it goes on from here
                         waiting_since = None
-                        if where is not None and not where[2]:
-                            # Data read earlier (a pre-buffer, or before a seek). If the
-                            # player stays here, read ahead from where that stretch ends.
-                            old_run += len(data)
-                            if (old_run >= REANCHOR_AFTER and where[1] < sess.size
-                                    and sess.anchored_at != where[1]):
-                                sess.anchor(where[1])
-                        else:
-                            old_run = 0
+                        # Data read earlier (a pre-buffer, a kept buffer, or before a seek) counts
+                        # once the player stays in it.
+                        old_run = old_run + len(data) if where is not None and not where[2] else 0
+                        self._feed(sess, pos, old_run)
                         continue
                     low, high = sess.window()
                     in_reach = low <= pos <= high + NEAR
@@ -334,9 +330,12 @@ class Handler(BaseHTTPRequestHandler):
                         if now - waiting_since < BUFFER_WAIT:
                             time.sleep(0.05)
                             continue
-                    if pos < sess.size - TAIL and (not in_reach or not sess.running() or sess.error is not None):
+                    if (pos < sess.size - TAIL and not sess.kept
+                            and (not in_reach or not sess.running() or sess.error is not None)):
                         # A real seek (or a stuck read-ahead): read ahead from here now. The
                         # first bytes come straight from the cloud until the buffer catches up.
+                        # Not while a kept buffer waits for the player: resuming reads the
+                        # file's header first, which must not wipe what was kept.
                         sess.anchor(pos)
                         moved_here = True
                     remote = _Remote(sess, pos, end)
@@ -352,6 +351,7 @@ class Handler(BaseHTTPRequestHandler):
                     remote.close()          # the buffer caught up: back to it
                     remote = None
                 elif pos - remote_from >= REANCHOR_AFTER and not (low <= pos <= high + NEAR):
+                    sess.kept = False
                     sess.anchor(pos)        # the player stays out here: read ahead from here
                     moved_here = True
                     remote_from = pos
@@ -359,6 +359,26 @@ class Handler(BaseHTTPRequestHandler):
             if remote is not None:
                 remote.close()
             sess.reader_exit()
+
+    @staticmethod
+    def _feed(sess, pos, old_run):
+        """Keep the read-ahead going on from the data the player is reading."""
+        end = sess.buffered_to(pos)
+        if end >= sess.size:
+            return
+        if sess.running() and sess.error is None:
+            low, high = sess.window()
+            if low <= end <= high or old_run < REANCHOR_AFTER:
+                return          # the read-ahead carries this data on, or this may be a quick look back
+        elif not sess.may_anchor(bufstream.RETRY_GAP):
+            return              # parked or stopped: start it again, but not on every block
+        try:
+            sess.anchor(end)
+        except engine.Stopped:
+            raise
+        except Exception as exc:    # the buffer still has data to play: keep serving it
+            sess.error = exc if isinstance(exc, engine.DownloadError) else engine.DownloadError(str(exc))
+            common.log('%s: read-ahead could not start: %s' % (sess.name, exc))
 
 
 class _Remote(object):

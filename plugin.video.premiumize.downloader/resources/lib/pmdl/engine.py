@@ -283,7 +283,7 @@ class NullSink(object):
 
 
 class RingBuffer(object):
-    """The buffer file of "Stream with buffer": nothing is kept.
+    """The buffer file of "Stream with buffer": the video is never saved whole.
 
     Everything is written to a log that wraps around the file: log position
     ``L`` lives at file offset ``L % capacity``, so the file never grows past
@@ -303,11 +303,24 @@ class RingBuffer(object):
     rewinds come from the buffer). The server reports where the player reads
     with :meth:`advance`; until it does (pre-buffering), the newest stretch
     may fill the whole buffer.
+
+    The buffer can outlive Kodi: ``journal`` is called with :meth:`state`
+    before the log moves more than ``reserve`` bytes past the last saved
+    state, so a saved state stays true even if Kodi is killed mid-write
+    (data the next ``reserve`` bytes could overwrite counts as gone). A ring
+    made from a saved ``state`` starts frozen: readable, with no writer.
     """
 
-    def __init__(self, path, capacity, keep_behind=None):
+    def __init__(self, path, capacity, keep_behind=None, state=None, journal=None, reserve=None, files=1):
         self.path = path
         self.capacity = int(capacity)
+        # Above 3.5 GB the log spans several files of equal size (FAT32 holds under 4 GB per file):
+        # file ``i`` holds offsets [i * part_size, (i + 1) * part_size). One file: exactly as before.
+        self.parts = max(1, int(files))
+        if self.capacity % self.parts:
+            raise ValueError('buffer size %d does not split into %d files' % (self.capacity, self.parts))
+        self.part_size = self.capacity // self.parts
+        self.paths = part_paths(path, self.parts)
         if keep_behind is None:
             keep_behind = min(self.capacity // 8, 256 * MB)
         self.keep_behind = min(int(keep_behind), self.capacity // 2)
@@ -318,7 +331,29 @@ class RingBuffer(object):
         self.reader = None          # where the player reads (None: no player yet)
         self.waiting = False        # the writer waits for the player (not a stall)
         self.closed = False
-        self.f = open(path, 'w+b', buffering=0)
+        self.frozen = False         # writes are dropped (the read-ahead is parked)
+        self.journal = journal
+        self.reserve = int(reserve or max(MB, min(128 * MB, self.capacity // 8)))
+        if state:
+            self.total = int(state['total'])
+            self.stretches = [[int(a), int(b), int(c)] for a, b, c in state['stretches']]
+            self.current = self.stretches[-1] if self.stretches else None
+            self.reader = None if state.get('reader') is None else int(state['reader'])
+            self.frozen = True
+            self._prune()
+            mode = 'r+b'
+        else:
+            mode = 'w+b'
+        self.files = []
+        try:
+            for p in self.paths:
+                self.files.append(open(p, mode, buffering=0))
+        except OSError:
+            for f in self.files:
+                f.close()
+            raise
+        self.f = self.files[0]
+        self.journaled = self.total     # the log may not pass this before the next journal entry
 
     def new_writer(self, start):
         """Start a new stretch at byte ``start``; older ones stay until overwritten."""
@@ -327,9 +362,51 @@ class RingBuffer(object):
             self.stretches.append(stretch)
             self.current = stretch
             self.waiting = False
+            self.frozen = False
             self._prune()
             self.cond.notify_all()
         return RingWriter(self, stretch)
+
+    def freeze(self):
+        """Take no more writes (the read-ahead is parked). A new writer starts them again."""
+        with self.cond:
+            self.frozen = True
+            self.waiting = False
+            self.cond.notify_all()
+
+    def _state(self):
+        # A writing ring may move up to ``journaled`` before saving again: count that as written.
+        total = self.total if self.frozen or self.closed else max(self.total, self.journaled)
+        floor = total - self.capacity
+        return {'capacity': self.capacity, 'files': self.parts, 'total': total, 'reader': self.reader,
+                'stretches': [list(s) for s in self.stretches if s is self.current or s[1] + s[2] > floor]}
+
+    def state(self):
+        """Where everything is, to rebuild the ring after Kodi restarts (see the class notes)."""
+        with self.cond:
+            return self._state()
+
+    def coverage(self, pos):
+        """(behind, ahead): intact bytes just before ``pos`` and from ``pos`` on.
+
+        Ahead follows stretches that carry on from each other (a pre-buffer,
+        then the read-ahead that continued it).
+        """
+        with self.cond:
+            pos = int(pos)
+            ahead, p = 0, pos
+            for _ in range(len(self.stretches) + 1):
+                s, log = self._find(p)
+                if s is None:
+                    break
+                ahead += s[0] + s[2] - p
+                p = s[0] + s[2]
+            behind = 0
+            if pos > 0:
+                s, log = self._find(pos - 1)
+                if s is not None:
+                    behind = pos - (s[0] + max(0, self.total - self.capacity - s[1]))
+            return behind, ahead
 
     def _prune(self):
         floor = self.total - self.capacity
@@ -396,20 +473,26 @@ class RingBuffer(object):
                 return None
             n = min(n, s[0] + s[2] - pos)
         out = []
+        handles = {}
         try:
-            with open(self.path, 'rb') as f:
-                at, left = log, n
-                while left > 0:
-                    idx = at % self.capacity
-                    f.seek(idx)
-                    chunk = f.read(min(left, self.capacity - idx))
-                    if not chunk:
-                        break
-                    out.append(chunk)
-                    at += len(chunk)
-                    left -= len(chunk)
+            at, left = log, n
+            while left > 0:
+                part, idx = divmod(at % self.capacity, self.part_size)
+                f = handles.get(part)
+                if f is None:
+                    f = handles[part] = open(self.paths[part], 'rb')
+                f.seek(idx)
+                chunk = f.read(min(left, self.part_size - idx))
+                if not chunk:
+                    break
+                out.append(chunk)
+                at += len(chunk)
+                left -= len(chunk)
         except (OSError, ValueError):
             return None
+        finally:
+            for f in handles.values():
+                f.close()
         with self.cond:
             if log < self.total - self.capacity:
                 return None     # the writer wrapped over these bytes while we read them
@@ -419,10 +502,17 @@ class RingBuffer(object):
         with self.cond:
             self.closed = True
             self.cond.notify_all()
-        try:
-            self.f.close()
-        except OSError:
-            pass
+        for f in self.files:
+            try:
+                f.close()
+            except OSError:
+                pass
+
+
+def part_paths(path, files):
+    """The files of a buffer: ``x.buf``, then ``x.2.buf``, ``x.3.buf``... when it spans several."""
+    base = path[:-4] if path.endswith('.buf') else path
+    return [path] + ['%s.%d.buf' % (base, i + 1) for i in range(1, int(files))]
 
 
 class RingWriter(object):
@@ -454,7 +544,7 @@ class RingWriter(object):
     def wait_room(self, n, stop=None):
         r = self.ring
         with r.cond:
-            while not r.closed and r.current is self.stretch and r.total + n > r._limit():
+            while not r.closed and not r.frozen and r.current is self.stretch and r.total + n > r._limit():
                 if stop is not None and stop.is_set():
                     break
                 r.waiting = True
@@ -465,19 +555,24 @@ class RingWriter(object):
     def write(self, data):
         r = self.ring
         with r.cond:
-            if r.closed or r.current is not self.stretch:
+            if r.closed or r.frozen or r.current is not self.stretch:
                 return
+            if r.journal is not None and r.total + len(data) > r.journaled:
+                # Save where everything is before the log moves past the last saved promise.
+                r.journaled = r.total + max(r.reserve, len(data))
+                r.journal(r._state())
             view = memoryview(data)
             while view:
-                idx = r.total % r.capacity
-                n = min(len(view), r.capacity - idx)
-                r.f.seek(idx)
-                part = view[:n]
-                while part:
-                    w = r.f.write(part)
+                part, idx = divmod(r.total % r.capacity, r.part_size)
+                n = min(len(view), r.part_size - idx)
+                f = r.files[part]
+                f.seek(idx)
+                chunk = view[:n]
+                while chunk:
+                    w = f.write(chunk)
                     if not w:
                         raise OSError(errno.EIO, 'write returned 0')
-                    part = part[w:]
+                    chunk = chunk[w:]
                 r.total += n
                 self.stretch[2] += n
                 view = view[n:]
@@ -499,9 +594,9 @@ class RingWriter(object):
         return self.ring.window()[0]
 
 
-def RingSink(path, capacity, start=0, keep_behind=None):
+def RingSink(path, capacity, start=0, keep_behind=None, files=1):
     """A ring buffer with one stretch starting at ``start`` (its writer owns the file)."""
-    ring = RingBuffer(path, capacity, keep_behind)
+    ring = RingBuffer(path, capacity, keep_behind, files=files)
     writer = ring.new_writer(start)
     writer.owns_ring = True
     ring.reader = int(start)

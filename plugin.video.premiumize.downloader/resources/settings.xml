@@ -264,6 +264,9 @@
                             <option label="30318">2048</option>
                             <option label="30319">3072</option>
                             <option label="30320">3584</option>
+                            <option label="30321">7168</option>
+                            <option label="30322">10752</option>
+                            <option label="30323">14336</option>
                         </options>
                     </constraints>
                     <control type="spinner" format="string"/>
