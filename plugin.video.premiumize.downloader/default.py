@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Plugin entry point: cloud browser, downloads list, playback."""
+import json
 import os
 import sys
 import threading
@@ -77,7 +78,11 @@ def fail_listing(message):
 
 def root():
     pm_ok, rd_ok = sources.pm_configured(), sources.rd_configured()
-    jobs = client.jobs_by_id(wait=2)
+    try:
+        st = client.status(wait=2)
+    except client.ServiceDown:
+        st = {'jobs': []}
+    jobs = dict((j['id'], j) for j in st['jobs'])
     active = [j for j in jobs.values() if j['status'] == 'downloading']
     summary = ''
     if active:
@@ -87,6 +92,9 @@ def root():
         waiting = len([j for j in jobs.values() if j['status'] in ('queued', 'paused', 'failed')])
         if waiting:
             summary = '%d waiting' % waiting
+    for b in client.prebuffers(st):
+        tag = 'pre-buffer ready' if b['full'] else 'pre-buffering %d%%' % (b['have'] * 100 // max(b['target'], 1))
+        summary = '%s  ·  %s' % (summary, tag) if summary else tag
     if pm_ok:
         add(item('premiumize.me cloud', 'DefaultNetwork.png'), url(action='cloud'))
     if rd_ok:
@@ -103,8 +111,67 @@ def root():
         add(item('Add Real-Debrid', 'DefaultAddonService.png',
                  plot='Sign in with a short code that you enter at real-debrid.com/device on your phone.'),
             url(action='rd_pair'), folder=False)
+    refresh_item()
     add(item('Settings', 'DefaultAddonProgram.png'), url(action='settings'), folder=False)
     end()
+
+
+# ======================================================================= refresh-rate switch
+# Kodi's "Adjust display refresh rate" (Settings > Player > Videos), one click away: some
+# displays go black when Kodi switches to a film's frame rate with HDR (the Epson projector),
+# others play films more smoothly with it on.
+
+REFRESH_SETTING = 'videoplayer.adjustrefreshrate'
+REFRESH_MODES = {0: 'Off', 1: 'Always', 2: 'On start / stop', 3: 'On start'}
+
+
+def kodi_rpc(method, **params):
+    reply = json.loads(xbmc.executeJSONRPC(json.dumps(
+        {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params})))
+    if 'error' in reply:
+        raise RuntimeError(reply['error'].get('message') or 'Kodi refused')
+    return reply.get('result')
+
+
+def refresh_mode():
+    """Kodi's current refresh-rate switching mode (0 = off), or None if it can't be read."""
+    try:
+        return int((kodi_rpc('Settings.GetSettingValue', setting=REFRESH_SETTING) or {}).get('value'))
+    except Exception:
+        return None
+
+
+def refresh_item():
+    mode = refresh_mode()
+    if mode is None:
+        return
+    state = REFRESH_MODES.get(mode, str(mode))
+    label = 'Adjust refresh rate: %s' % ('[COLOR orange]Off[/COLOR]' if mode == 0 else state)
+    add(item(label, 'DefaultAddonVideo.png', plot=(
+        'Kodi\'s "Adjust display refresh rate" (Settings > Player > Videos). Select to switch it on or off.[CR][CR]'
+        'On: the display switches to the film\'s frame rate, for smoother motion.[CR]'
+        'Off: for displays that go black when it switches with HDR, such as the Epson projector.')),
+        url(action='refreshrate'), folder=False)
+
+
+def action_refreshrate():
+    mode = refresh_mode()
+    if mode is None:
+        return DIALOG.ok(common.NAME, 'Kodi did not say whether refresh-rate switching is on.')
+    path = os.path.join(common.profile_dir(), 'prefs.json')
+    prefs = common.read_json(path, {})
+    if mode:
+        prefs['refresh_on'] = mode          # remember which "on" to go back to
+        common.write_json(path, prefs)
+        new = 0
+    else:
+        new = int(prefs.get('refresh_on') or 2)
+    try:
+        kodi_rpc('Settings.SetSettingValue', setting=REFRESH_SETTING, value=new)
+    except Exception as exc:
+        return DIALOG.ok(common.NAME, 'Could not change it: %s' % exc)
+    common.notify(REFRESH_MODES.get(new, str(new)), 'Adjust display refresh rate', 3000)
+    xbmc.executebuiltin('Container.Refresh')
 
 
 def gauge(percent, width=20):
@@ -725,10 +792,13 @@ def action_play():
                 if picked < 0:
                     return cancel_resolve()
                 choice = picked + 1
-            mode = {1: 'now', 2: 'download', 3: 'stream', 4: 'buffer'}.get(choice, 'now')
+            mode = {1: 'now', 2: 'download', 3: 'stream', 4: 'buffer', 5: 'prebuffer'}.get(choice, 'now')
 
     if mode == 'buffer':
         return play_buffered()
+    if mode == 'prebuffer':
+        cancel_resolve()
+        return action_prebuffer()
 
     try:
         if mode == 'stream':
@@ -758,7 +828,7 @@ def play_buffered():
     try:
         it = item_for_args()
         res = client.cmd('buffer_start', id=it['id'], name=it['name'], size=it['size'],
-                         src_link=it.get('src_link'))
+                         src_link=it.get('src_link'), fid=ARGS.get('fid'), path=ARGS.get('path'))
     except (ApiError, client.ServiceDown) as exc:
         DIALOG.ok(common.NAME, str(exc))
         return cancel_resolve()
@@ -773,15 +843,16 @@ def action_prebuffer():
     try:
         it = item_for_args()
         res = client.cmd('buffer_start', id=it['id'], name=it['name'], size=it['size'],
-                         src_link=it.get('src_link'), prefill=True)
+                         src_link=it.get('src_link'), prefill=True, fid=ARGS.get('fid'), path=ARGS.get('path'))
     except (ApiError, client.ServiceDown) as exc:
         return DIALOG.ok(common.NAME, str(exc))
-    common.notify('Filling up to %s. Then play it with "Stream with buffer". Pre-buffering another file '
-                  'replaces this one.' % common.human_gb(res['capacity']), 'Pre-buffering: %s' % short(name), 8000)
+    common.notify('Filling up to %s; progress in Downloads. Then play it with "Stream with buffer". '
+                  'Pre-buffering another file replaces this one.' % common.human_gb(res['capacity']),
+                  'Pre-buffering: %s' % short(name), 8000)
 
 
 CHOICES = ['Play now (keeps downloading in the background)', 'Download only', 'Stream from cloud (no download)',
-           'Stream with buffer (nothing kept)']
+           'Stream with buffer (nothing kept)', 'Pre-buffer (fill the stream buffer now)']
 
 
 def action_choose():
@@ -793,9 +864,11 @@ def action_choose():
         picked = DIALOG.select(name, CHOICES)
         if picked < 0:
             return
-        pick = ('now', 'download', 'stream', 'buffer')[picked]
+        pick = ('now', 'download', 'stream', 'buffer', 'prebuffer')[picked]
     if pick == 'download':
         return action_download()
+    if pick == 'prebuffer':
+        return action_prebuffer()
     if pick in ('stream', 'buffer'):
         return xbmc.executebuiltin('PlayMedia(%s)' % url(action='play', mode=pick, **params))
     try:
@@ -874,11 +947,49 @@ def job_plot(job):
     return '[CR]'.join(lines)
 
 
+def prebuffer_entry(b):
+    """A pre-buffer in the Downloads list: select to play it, long-press to cancel."""
+    pct = b['have'] * 100 // max(b['target'], 1)
+    if b['error']:
+        tag, color = 'pre-buffer failed', 'red'
+    elif b['full']:
+        tag, color = 'pre-buffer ready', 'springgreen'
+    else:
+        tag, color = 'pre-buffering %d%%' % pct, 'deepskyblue'
+    right = '%s of %s' % (common.human_gb(b['have']), common.human_gb(b['target']))
+    lines = [b['name'], right + ' in the stream buffer (nothing is kept after playback)']
+    if b['speed'] and not b['full']:
+        lines.append(common.human_speed(b['speed']))
+    if b['error']:
+        lines.append('[COLOR red]%s[/COLOR]' % b['error'])
+    lines.append('Select to play it with "Stream with buffer". The corner bar shows live progress. '
+                 'Pre-buffering another file replaces this one.')
+    li = item('[COLOR %s][%s][/COLOR]  %s' % (color, tag, b['name']), 'DefaultVideo.png', right, '[CR]'.join(lines))
+    params = dict(id=b['id'], name=b['name'], size=b['size'], mode='buffer', **(b.get('meta') or {}))
+    li.addContextMenuItems([('Play with buffer', play_cmd(action='play', **params)),
+                            ('Cancel pre-buffer', run(action='buffer_cancel', sid=b['sid'], name=b['name']))])
+    li.setProperty('IsPlayable', 'true')
+    add(li, url(action='play', **params), folder=False)
+
+
+def action_buffer_cancel():
+    try:
+        client.cmd('buffer_cancel', sid=ARGS['sid'])
+    except client.ServiceDown as exc:
+        return DIALOG.ok(common.NAME, str(exc))
+    common.notify(short(ARGS.get('name') or ''), 'Pre-buffer cancelled', 3000)
+    xbmc.executebuiltin('Container.Refresh')
+
+
 def downloads():
     try:
-        jobs = client.status()['jobs']
+        st = client.status()
     except client.ServiceDown as exc:
         return fail_listing(str(exc))
+    jobs = st['jobs']
+    pre = client.prebuffers(st)
+    for b in pre:
+        prebuffer_entry(b)
     active = [j for j in jobs if j['status'] == 'downloading']
     if active:
         add(item('[B]Show download progress[/B]', 'DefaultAddonService.png'), url(action='progress'), folder=False)
@@ -887,7 +998,7 @@ def downloads():
         common_ctx.append(('Pause all', run(action='job', cmd='pause_all')))
     if any(j['status'] in ('paused', 'failed') for j in jobs):
         common_ctx.append(('Resume all', run(action='job', cmd='resume_all')))
-    if not jobs:
+    if not jobs and not pre:
         add(item('Nothing here yet. Pick a video in your cloud to download it.', 'DefaultIconInfo.png'),
             common.PLUGIN)
     for job in jobs:
@@ -1565,6 +1676,8 @@ def main():
             action_choose()
         elif action == 'prebuffer':
             action_prebuffer()
+        elif action == 'buffer_cancel':
+            action_buffer_cancel()
         elif action == 'playjob':
             action_playjob()
         elif action == 'download':
@@ -1597,6 +1710,8 @@ def main():
             action_speedtest()
         elif action == 'drivetest':
             action_drivetest()
+        elif action == 'refreshrate':
+            action_refreshrate()
     except client.ServiceDown as exc:
         DIALOG.ok(common.NAME, str(exc))
         if action in ('play', 'playjob'):

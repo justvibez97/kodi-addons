@@ -114,7 +114,8 @@ class Handler(BaseHTTPRequestHandler):
             query = urllib.parse.parse_qs(parts.query)
             if (query.get('token') or [''])[0] != self.token:
                 return self._send_json({'error': 'forbidden'}, 403)
-            return self._send_json({'jobs': self.manager.snapshot(), 'active': self.manager.active()})
+            return self._send_json({'jobs': self.manager.snapshot(), 'active': self.manager.active(),
+                                    'buffers': self.manager.buffer_snapshot()})
         m = re.match(r'^/stream/([^/]+)/', path)
         if m:
             return self._stream(urllib.parse.unquote(m.group(1)), head)
@@ -131,8 +132,11 @@ class Handler(BaseHTTPRequestHandler):
         if cmd == 'start_now':
             return mgr.start_now(job_id)
         if cmd == 'buffer_start':
+            meta = dict((k, args[k]) for k in ('fid', 'path') if args.get(k))
             return mgr.buffer_start(job_id, args['name'], int(args['size']), args.get('src_link'),
-                                    prefill=bool(args.get('prefill')))
+                                    prefill=bool(args.get('prefill')), meta=meta)
+        if cmd == 'buffer_cancel':
+            return mgr.buffer_cancel(args.get('sid'))
         simple = {'pause': mgr.pause, 'resume': mgr.resume, 'cancel': mgr.cancel,
                   'delete_local': mgr.delete_local, 'forget': mgr.forget}
         if cmd in simple:

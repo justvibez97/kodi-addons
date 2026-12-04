@@ -187,7 +187,21 @@ class Manager(object):
             folders.append(temp)
         return folders
 
-    def buffer_start(self, file_id, name, size, src_link=None, prefill=False):
+    def buffer_snapshot(self):
+        """Every stream buffer: what is in it, for the Downloads list and the progress bar."""
+        with self.lock:
+            sessions = list(self.buffers.values())
+        return [s.snapshot() for s in sessions if not s.closed]
+
+    def buffer_cancel(self, sid):
+        with self.lock:
+            sess = self.buffers.pop(sid, None)
+        if sess is not None:
+            sess.close()
+            common.log('pre-buffer cancelled: %s' % sess.name)
+        return sess is not None
+
+    def buffer_start(self, file_id, name, size, src_link=None, prefill=False, meta=None):
         """Open a "Stream with buffer" session.
 
         It starts reading when the player asks; with ``prefill`` it starts at
@@ -199,6 +213,8 @@ class Manager(object):
         with self.lock:
             for sess in self.buffers.values():
                 if sess.file_id == file_id and not sess.closed:
+                    if meta:
+                        sess.meta.update(meta)
                     if prefill and not sess.started():
                         sess.prefill = True
                         sess.anchor(0)
@@ -230,6 +246,7 @@ class Manager(object):
             connections=connections, service=sources.service_name(file_id),
             max_buffer=max(32, common.setting_int('buffer_mb', 192)) * engine.MB,
             log=lambda m: common.log('%s: %s' % (name, m)), prefill=prefill)
+        sess.meta.update(meta or {})
         with self.lock:
             self.buffers[sess.id] = sess
         common.log('%s: %s (%s buffer in %s)' % ('pre-buffer' if prefill else 'stream with buffer', name,

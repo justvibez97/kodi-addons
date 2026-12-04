@@ -78,7 +78,8 @@ settings and downloads carry over.
 | --- | --- |
 | Watch now, keep it afterwards | Select the video → **Play now** |
 | Watch without keeping it, buffered ahead | Select → **Stream with buffer (nothing kept)** |
-| Start a long video with a full buffer | Long-press → **Pre-buffer (fill the stream buffer now)**, wait for *Pre-buffer ready*, then **Stream with buffer** |
+| Start a long video with a full buffer | Select (or long-press) → **Pre-buffer (fill the stream buffer now)**; follow it in the corner bar or at the top of **Downloads**, then select it there (or **Stream with buffer**) to play |
+| Switch Kodi's refresh-rate matching off or on | Main menu → **Adjust refresh rate** (one click; off for a display that goes black with 24 Hz HDR) |
 | Download for later | Select → **Download only** (or long-press → *Download*) |
 | A whole season or folder | Long-press the folder → **Download whole folder** |
 | See progress | Corner progress bar, **Downloads**, or **Show download progress** |

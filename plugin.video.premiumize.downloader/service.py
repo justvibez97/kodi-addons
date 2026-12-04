@@ -46,10 +46,22 @@ class ProgressBar(object):
             self.dlg = None
 
 
-def bar_text(jobs):
+def prebuffer_text(buffers):
+    """The corner bar for a pre-buffer that is still filling, or None."""
+    filling = [b for b in buffers if b['prefill'] and not b['full'] and not b['error']]
+    if not filling:
+        return None
+    b = filling[0]
+    pct = b['have'] * 100.0 / max(b['target'], 1)
+    heading = 'Pre-buffering  ·  %s' % common.human_speed(b['speed'])
+    detail = '%s  ·  %s of %s' % (b['name'], common.human_gb(b['have']), common.human_gb(b['target']))
+    return pct, heading, detail
+
+
+def bar_text(jobs, buffers=()):
     active = [j for j in jobs if j['status'] == 'downloading']
     if not active:
-        return None
+        return prebuffer_text(buffers)
     queued = len([j for j in jobs if j['status'] == 'queued'])
     speed = sum(j.get('speed') or 0 for j in active)
     job = active[0]
@@ -70,6 +82,8 @@ def bar_text(jobs):
     extra = len(active) - 1 + queued
     if extra:
         detail += '  (+%d more)' % extra
+    if prebuffer_text(buffers):
+        detail += '  (+ pre-buffer)'
     return pct, heading, detail
 
 
@@ -124,8 +138,9 @@ def main():
                 else:
                     common.notify(detail, 'Pre-buffer failed: %s' % name, 8000)
             jobs = manager.snapshot()
+            buffers = manager.buffer_snapshot()
 
-            text = bar_text(jobs)
+            text = bar_text(jobs, buffers)
             show_bar = (text is not None and common.setting_bool('progress_bg') and
                         (common.setting_bool('progress_bg_playback') or not player.isPlayingVideo()))
             if show_bar:
@@ -140,7 +155,8 @@ def main():
             # Refresh the Downloads list only when a job changes state: every
             # refresh re-runs the plugin, and Kodi shows its busy spinner meanwhile.
             # Live numbers are in the progress bar and the progress window.
-            sig = tuple((j['id'], j['status']) for j in jobs)
+            sig = tuple((j['id'], j['status']) for j in jobs) + tuple(
+                (b['sid'], b['prefill'], b['full'], bool(b['error'])) for b in buffers)
             if sig != last_sig and last_sig is not None and viewing_downloads():
                 xbmc.executebuiltin('Container.Refresh')
             last_sig = sig

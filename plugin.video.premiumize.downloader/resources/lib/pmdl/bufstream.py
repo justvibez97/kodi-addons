@@ -86,6 +86,20 @@ class Session(object):
         self.error = None
         self.prefill = prefill          # pre-buffered and not played yet: kept until played or replaced
         self.announced = False          # "pre-buffer ready" shown
+        self.meta = {}                  # where the file is in the cloud (fid, path), to play it from Downloads
+
+    def target(self):
+        """How much a pre-buffer fills: the buffer, or the rest of the file if that is smaller."""
+        start = self.anchored_at or 0
+        return max(1, min(self.capacity, self.size - start))
+
+    def snapshot(self):
+        have, full = self.filled()
+        target = self.target()
+        return {'sid': self.id, 'id': self.file_id, 'name': self.name, 'size': self.size,
+                'capacity': self.capacity, 'target': target, 'have': min(have, target), 'full': full,
+                'prefill': self.prefill, 'speed': 0 if full else self.speed(), 'playing': self.readers > 0,
+                'error': str(self.error) if self.error is not None else None, 'meta': dict(self.meta)}
 
     # ------------------------------------------------------------ cloud link
 

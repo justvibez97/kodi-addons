@@ -41,6 +41,20 @@ from pmdl import bufstream, client, common, engine, storage  # noqa: E402
 from pmdl.manager import Manager  # noqa: E402
 from pmdl.server import LocalServer  # noqa: E402
 import test_engine as te  # noqa: E402
+import xbmcgui  # noqa: E402  (stub)
+import xbmcplugin  # noqa: E402  (stub)
+sys.argv = ['plugin://plugin.video.premiumize.downloader/', '1', '']
+import default  # noqa: E402
+import service  # noqa: E402
+
+
+def listing(fn, **args):
+    """Run a plugin listing and return [(label, label2, url, ListItem)]."""
+    del xbmcplugin.ITEMS[:]
+    default.ARGS.clear()
+    default.ARGS.update(args)
+    fn()
+    return [(li.getLabel(), li.label2, u, li) for u, li, folder in xbmcplugin.ITEMS]
 
 MB = engine.MB
 FAILS = []
@@ -369,16 +383,41 @@ try:
 
     print('\nE. Pre-buffer')
     ep = 'Show.S01E01.avi'
-    res = client.cmd('buffer_start', id='e1', name=ep, size=SIZE, prefill=True)
-    pre = session_for(res['sid'])
+    urllib.request.urlopen('http://127.0.0.1:%d/ctl?rate=4' % PM_PORT).read()     # ~8 s to fill: time to look
+    xbmcgui.SELECT[:] = [4]                     # the click menu: 5th choice, "Pre-buffer"
+    default.ARGS.clear()
+    default.ARGS.update(id='e1', fid='fss', path='Shows/Show S01', name=ep, size=str(SIZE))
+    default.action_choose()
+    pre = next((s for s in mgr.buffers.values() if s.file_id == 'e1'), None)
+    check(pre is not None and pre.prefill and pre.meta.get('fid') == 'fss',
+          'E0 "Pre-buffer" in the click menu starts a pre-buffer (cloud folder kept for playback)')
+    res = {'sid': pre.id if pre else None}
+    time.sleep(2)
+    filling = client.prebuffers(client.status())
+    b = filling[0] if filling else {}
+    check(filling and not b['full'] and 0 < b['have'] < b['target'] == 256 * MB and b['speed'] > 0,
+          'E0 progress reported while filling: %d of %d MB at %.1f MB/s' % (
+              b.get('have', 0) // MB, b.get('target', 0) // MB, b.get('speed', 0) / MB))
+    bar = service.bar_text([], client.status()['buffers'])
+    check(bar and bar[1].startswith('Pre-buffering') and ep in bar[2] and 0 < bar[0] < 100,
+          'E0 corner bar: "%s" / "%s" (%d%%)' % (bar[1], bar[2], bar[0]) if bar else 'E0 corner bar shown')
+    rows = listing(default.downloads)
+    check(rows and '[pre-buffering' in rows[0][0] and 'mode=buffer' in rows[0][2] and 'fid=fss' in rows[0][2],
+          'E0 Downloads lists it first: %s | %s' % (rows[0][0] if rows else None, rows[0][1] if rows else None))
+    rows = listing(default.root)
+    dl_row = [r for r in rows if r[0] == 'Downloads']
+    check(dl_row and 'pre-buffering' in dl_row[0][1], 'E0 main menu Downloads line: "%s"' % (dl_row[0][1] if dl_row else None))
     events = []
-    deadline = time.time() + 30
+    deadline = time.time() + 40
     while time.time() < deadline and not events:
         events = mgr.buffer_events()
         time.sleep(0.2)
     have, full = pre.filled()
     check(events and events[0][0] == 'ready' and full and have == 256 * MB,
           'E1 pre-buffer fills the whole buffer, then says it is ready (%s, %d MB)' % (events, have // MB))
+    rows = listing(default.downloads)
+    check(rows and '[pre-buffer ready]' in rows[0][0] and service.bar_text([], client.status()['buffers']) is None,
+          'E1 Downloads says ready, corner bar gone: %s' % (rows[0][0] if rows else None))
     time.sleep(bufstream.IDLE_CLOSE + 0.5)
     mgr.buffer_reap('')
     check(mgr.buffer_session(pre.id) is pre and not mgr.buffer_events(), 'E2 kept while waiting to be played; told once')
@@ -406,12 +445,17 @@ try:
     res = client.cmd('buffer_start', id='e2', name='Show.S01E02.avi', size=SIZE, prefill=True)
     check(mgr.buffer_session(pre.id) is None and len(mgr.buffers) == 1, 'E6 pre-buffering another file replaces it')
     urllib.request.urlopen('http://127.0.0.1:%d/ctl?rate=8' % PM_PORT).read()
-    for sid in list(mgr.buffers):
-        mgr.buffers.pop(sid).close()
+    rows = listing(default.downloads)
+    cancel = [c for c in rows[0][3].context if c[0] == 'Cancel pre-buffer'] if rows else []
+    check(cancel, 'E7 long-press on the Downloads entry offers "Cancel pre-buffer"')
+    default.ARGS.clear()
+    default.ARGS.update(sid=res['sid'], name='Show.S01E02.avi')
+    default.action_buffer_cancel()
     deadline = time.time() + 15
     while time.time() < deadline and Watcher(dl_dir).files():
         time.sleep(0.25)
-    check(not Watcher(dl_dir).files(), 'E6 buffer files deleted')
+    check(not mgr.buffers and not Watcher(dl_dir).files() and not client.prebuffers(client.status()),
+          'E7 cancelled: gone from the list, buffer file deleted')
 
     print('\nC. Real-Debrid (mock closes every connection, like the real servers)')
     name_rd = 'Single.Movie.2025.720p.avi'

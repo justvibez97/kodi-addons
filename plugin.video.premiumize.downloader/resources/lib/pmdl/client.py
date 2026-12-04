@@ -43,6 +43,11 @@ def jobs_by_id(wait=0.5):
         return {}
 
 
+def prebuffers(st):
+    """Pre-buffers (filled ahead of playback) from a status() reply."""
+    return [b for b in st.get('buffers') or [] if b.get('prefill')]
+
+
 def cmd(_command, **args):
     base, token = _endpoint()
     body = json.dumps({'token': token, 'cmd': _command, 'args': args}).encode('utf-8')
