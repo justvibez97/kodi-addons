@@ -102,6 +102,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/ctl':
             if 'rate' in q:
                 STATE['rate'] = float(q['rate'])
+            if 'duration' in q:
+                STATE['duration'] = float(q['duration'])
             return self._json(STATE)
         if path.startswith('/api/'):
             if self.headers.get('Authorization') != 'Bearer ' + KEY:
@@ -128,6 +130,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'status': 'error', 'code': 'not_found', 'message': 'not found'})
             e = entry(item_id)
             e['folder_id'] = TREE[item_id][1]
+            if TREE[item_id][3] == 'video':
+                e['duration'] = str(STATE.get('duration') or '')     # premiumize gives seconds as text
             e['status'] = 'success'
             return self._json(e)
         if method in ('item/delete', 'folder/delete'):

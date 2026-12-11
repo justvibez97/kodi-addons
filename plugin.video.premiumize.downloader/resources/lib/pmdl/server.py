@@ -11,6 +11,7 @@
 import json
 import os
 import re
+import select
 import socket
 import threading
 import time
@@ -21,6 +22,10 @@ from . import bufstream, common, engine
 
 BLOCK = 1024 * 1024
 SWITCH_BACK = 8 * 1024 * 1024
+# A guarded "Play now" never reads from the cloud for bytes this close past the download: a
+# second stream would share the line with the download and slow both (seen 2026-12-11:
+# download down to 1.1 MB/s while the player read from the cloud). Far seeks still do.
+GUARD_GAP = 256 * 1024 * 1024
 # Stream with buffer: a read up to NEAR past the buffer waits for it; reading
 # REANCHOR_AFTER bytes outside it means the player really moved there.
 NEAR = 32 * 1024 * 1024
@@ -62,6 +67,12 @@ class _Server(ThreadingHTTPServer):
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
+            # On Windows a shutdown doesn't wake a thread already waiting on the socket (an idle
+            # keep-alive connection waiting for Kodi's next request); closing the handle does.
+            try:
+                getattr(sock, '_real_close', sock.close)()
+            except OSError:
+                pass
 
     def handle_error(self, request, client_address):
         pass
@@ -77,6 +88,9 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 20            # idle keep-alive connections end after this
     manager = None
     token = None
+    stopping = threading.Event()        # the service is stopping: every stream ends now
+    remotes = set()                     # open reads from the cloud, closed when stopping
+    remotes_lock = threading.Lock()
 
     def log_message(self, fmt, *args):
         common.debug('http: ' + re.sub(r'token=\w+', 'token=...', fmt % args))
@@ -115,7 +129,8 @@ class Handler(BaseHTTPRequestHandler):
             if (query.get('token') or [''])[0] != self.token:
                 return self._send_json({'error': 'forbidden'}, 403)
             return self._send_json({'jobs': self.manager.snapshot(), 'active': self.manager.active(),
-                                    'buffers': self.manager.buffer_snapshot()})
+                                    'buffers': self.manager.buffer_snapshot(),
+                                    'line_speed': self.manager.line_speed()})
         m = re.match(r'^/stream/([^/]+)/', path)
         if m:
             return self._stream(urllib.parse.unquote(m.group(1)), head)
@@ -131,6 +146,8 @@ class Handler(BaseHTTPRequestHandler):
             return mgr.enqueue(args['items'], args['root'], start_id=args.get('start_id'))
         if cmd == 'start_now':
             return mgr.start_now(job_id)
+        if cmd == 'set_duration':
+            return mgr.set_duration(job_id, args.get('duration'))
         if cmd == 'buffer_start':
             meta = dict((k, args[k]) for k in ('fid', 'path') if args.get(k))
             return mgr.buffer_start(job_id, args['name'], int(args['size']), args.get('src_link'),
@@ -200,6 +217,7 @@ class Handler(BaseHTTPRequestHandler):
             # long as it likes. Shutdown still ends it by closing the socket.
             self.connection.settimeout(None)
             pump(start, end)
+            self.connection.settimeout(self.timeout)    # idle again: a waiting keep-alive ends in time
         except (_ClientGone, engine.Stopped):
             self.close_connection = True
         except (ConnectionError, OSError) as exc:
@@ -229,10 +247,22 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _write(self, data):
-        try:
-            self.wfile.write(data)
-        except (ConnectionError, OSError):
-            raise _ClientGone()
+        # In small pieces, and only when the player can take them: a paused player stops
+        # reading, and a send blocked on it would keep Kodi from quitting.
+        view = memoryview(data)
+        while view:
+            if self.stopping.is_set():
+                raise _ClientGone()
+            try:
+                _r, writable, _x = select.select([], [self.connection], [], 0.5)
+                if not writable:
+                    continue
+                sent = self.connection.send(view[:65536])
+            except (ConnectionError, OSError, ValueError):
+                raise _ClientGone()
+            if not sent:
+                raise _ClientGone()
+            view = view[sent:]
 
     def _pump(self, src, pos, end):
         remote = None
@@ -262,11 +292,14 @@ class Handler(BaseHTTPRequestHandler):
                     waiting_since = None
                     self._write(data)
                     pos += len(data)
+                    src.reading(pos)
                     continue
 
                 if remote is None:
                     # Not on disk yet. Wait if the download is about to get here,
                     # otherwise read this part straight from the cloud.
+                    if self.stopping.is_set():
+                        raise _ClientGone()
                     if src.downloading():
                         now = time.time()
                         waiting_since = waiting_since or now
@@ -274,13 +307,19 @@ class Handler(BaseHTTPRequestHandler):
                         speed = src.speed()
                         gap = pos - have
                         soon = speed > 0 and gap / speed < 3.0
+                        if getattr(src, 'guarded', False) and gap <= GUARD_GAP:
+                            time.sleep(0.2)
+                            continue
                         if (soon and waited < 8) or (speed == 0 and waited < 3):
                             time.sleep(0.1)
                             continue
                     remote = _Remote(src, pos, end)
+                    with self.remotes_lock:
+                        self.remotes.add(remote)
                 data = remote.read(min(BLOCK, end - pos + 1))
                 self._write(data)
                 pos += len(data)
+                src.reading(pos)
                 if src.written() > pos + SWITCH_BACK:
                     remote.close()      # the download overtook us: back to the local file
                     remote = None
@@ -416,6 +455,8 @@ class _Remote(object):
         return data
 
     def close(self):
+        with Handler.remotes_lock:
+            Handler.remotes.discard(self)
         self.conn.close()
 
 
@@ -423,6 +464,7 @@ class LocalServer(object):
     def __init__(self, manager, token, port):
         Handler.manager = manager
         Handler.token = token
+        Handler.stopping.clear()
         self.httpd = None
         for candidate in (port, 0):
             try:
@@ -438,6 +480,14 @@ class LocalServer(object):
         self.thread.start()
 
     def stop(self):
+        Handler.stopping.set()
+        with Handler.remotes_lock:
+            remotes = list(Handler.remotes)
+        for remote in remotes:
+            try:
+                remote.conn.close()         # unblocks a read waiting on the cloud
+            except Exception:
+                pass
         try:
             self.httpd.close_connections()
             self.httpd.shutdown()

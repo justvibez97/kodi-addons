@@ -212,6 +212,14 @@ msgctxt "#30323"
 msgid "14 GB (4 files)"
 msgstr ""
 
+msgctxt "#30330"
+msgid "Play now: start when it can play without pausing"
+msgstr ""
+
+msgctxt "#30331"
+msgid "Play now waits until enough is downloaded for the rest to arrive in time (from the video's length and the speed your line keeps up), and pauses once with a countdown if the download falls behind."
+msgstr ""
+
 msgctxt "#30400"
 msgid "Advanced"
 msgstr ""

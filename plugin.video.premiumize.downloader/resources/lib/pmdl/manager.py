@@ -55,6 +55,9 @@ class StreamSource(object):
             self.name = job['name']
             self.dest = job['dest']
             self.part = job['part']
+            # "Play now" with a known length: the service's guard pauses playback before it
+            # catches up, so the stream waits for the download rather than racing it.
+            self.guarded = bool(job.get('duration')) and common.setting_bool('play_when_safe')
 
     def _job(self):
         return self.mgr.jobs.get(self.id) or {}
@@ -64,6 +67,10 @@ class StreamSource(object):
 
     def path(self):
         return self.dest if self.done() else self.part
+
+    def reading(self, pos):
+        """The player has read up to byte ``pos`` (play while downloading)."""
+        self.mgr.served[self.id] = (pos, time.time())
 
     def written(self):
         if self.done():
@@ -104,6 +111,10 @@ class Manager(object):
         self._saved_at = 0
         self.buffers = {}           # session id -> bufstream.Session ("Stream with buffer")
         self._restore_buffers()
+        self.served = {}            # job id -> (byte the player read up to, when): "Play now" playback
+        self.line_path = os.path.join(common.profile_dir(), 'line.json')
+        self.line = common.read_json(self.line_path, [])   # [(time, bytes/s)]: minutes of steady downloading
+        self._line_mark = None
         resume = common.setting_bool('resume_on_start')
         for job in self.jobs.values():
             if job['status'] in ('downloading', 'queued'):
@@ -535,9 +546,53 @@ class Manager(object):
             while waiting and busy < limit:
                 self._start(waiting.pop(0))
                 busy += 1
+        self._measure_line(now)
         if self._dirty or (self.runners and now - self._saved_at > 5):
             self._dirty = True
             self.save()
+
+    # ------------------------------------------------------------- the line's steady speed
+
+    def _measure_line(self, now):
+        """Every minute a download runs flat out, note its speed.
+
+        The first minutes of a download can be much faster than what the line
+        keeps up later (seen 2026-12-11: 32 MB/s for 2 minutes, then ~14), so
+        "Play now" plans with what downloads actually sustained, not with the
+        speed of the moment.
+        """
+        with self.lock:
+            dls = [r.dl for r in self.runners.values() if r.dl is not None and r.dl.state == 'running']
+        if not dls or any(d.max_rate for d in dls) or any(d.started_at and now - d.started_at < 150 for d in dls):
+            self._line_mark = None          # nothing running, a speed limit, or still in its first minutes
+            return
+        got = sum(d.received for d in dls)
+        if self._line_mark is None or got < self._line_mark[1]:
+            self._line_mark = (now, got)
+            return
+        t0, g0 = self._line_mark
+        if now - t0 >= 60:
+            self.line.append((now, (got - g0) / (now - t0)))
+            self.line = self.line[-120:]
+            self._line_mark = (now, got)
+            try:
+                common.write_json(self.line_path, self.line)
+            except OSError:
+                pass
+
+    def line_speed(self):
+        """What downloads sustained lately (bytes/s): the low quarter of the last hour of minutes, or None."""
+        recent = sorted(rate for t, rate in self.line if time.time() - t < 3 * 86400)[-60:]
+        if len(recent) < 5:
+            return None
+        return recent[len(recent) // 4]
+
+    def set_duration(self, job_id, seconds):
+        with self.lock:
+            job = self.jobs.get(job_id)
+            if job is not None and seconds:
+                job['duration'] = float(seconds)
+                self._touch()
 
     def _start(self, job):
         job['status'] = 'downloading'

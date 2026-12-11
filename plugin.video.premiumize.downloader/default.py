@@ -15,7 +15,7 @@ import xbmcvfs
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resources', 'lib'))
 
-from pmdl import client, common, engine, realdebrid, sources, storage  # noqa: E402
+from pmdl import client, common, engine, playsafe, realdebrid, sources, storage  # noqa: E402
 from pmdl.api import ApiError, device_code, poll_device_token  # noqa: E402
 
 HANDLE = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].lstrip('-').isdigit() else -1
@@ -320,7 +320,10 @@ def add_file(e, fid, path, jobs, ask, show_all, tag=''):
     params = dict(id=e['id'], fid=fid or e.get('folder_id'), path=path, name=e['name'], size=size)
     if video:
         li.addContextMenuItems(file_context(e, params['fid'], path, job))
-        if ask and not job:
+        unfinished = job is not None and job['status'] != 'done'
+        if unfinished or (not job and common.setting_int('click_action', 0) == 1):
+            add(li, url(action='choose', pick='now', **params), folder=False)
+        elif ask and not job:
             # Ask before playback starts. A dialog opened while Kodi is already
             # starting playback can end up invisible (seen with Umbrestuary).
             add(li, url(action='choose', **params), folder=False)
@@ -1032,6 +1035,8 @@ def action_choose():
     # Drive picker and space checks happen here, before playback starts.
     if enqueue([it], start_id=it['id'], quiet=True) is None:
         return
+    if not wait_until_safe(it['id'], it['name'], it['size']):
+        return
     xbmc.executebuiltin('PlayMedia(%s)' % url(action='play', **params))
 
 
@@ -1092,6 +1097,118 @@ def action_delete_disc():
     _remove_disc_folder(root)
     common.notify('Deleted: %s' % short(name))
     xbmc.executebuiltin('Container.Refresh')
+
+
+def video_duration(file_id, name, size):
+    """The video's length in seconds (premiumize's details, else its own header), or None. Cached."""
+    cache_path = os.path.join(common.profile_dir(), 'durations.json')
+    cache = common.read_json(cache_path, {})
+    if file_id in cache:
+        return cache[file_id]
+    seconds = None
+    if not realdebrid.is_rd(file_id):
+        try:
+            seconds = float(api().item_details(file_id).get('duration') or 0) or None
+        except (ApiError, TypeError, ValueError):
+            seconds = None
+    if not seconds:
+        try:
+            link = sources.resolve(file_id)[0]
+            conn = engine.Connection(timeout=30)
+
+            def read_range(start, n):
+                resp = conn.get(link, start, start + n - 1)
+                data = resp.read()
+                conn.finish_response()
+                return data
+            try:
+                seconds = playsafe.duration_of(name, size, read_range)
+            finally:
+                conn.close()
+        except Exception as exc:
+            common.log('could not read the length of %s: %s' % (name, exc))
+    if seconds:
+        cache[file_id] = seconds
+        try:
+            common.write_json(cache_path, cache)
+        except OSError:
+            pass
+    return seconds
+
+
+def wait_until_safe(job_id, name, size):
+    """Before "Play now": wait until playback can run to the end without pausing. True: play now."""
+    if not common.setting_bool('play_when_safe'):
+        return True
+    duration = video_duration(job_id, name, size)
+    if not duration:
+        return True                             # no length known: play at once, as before
+    try:
+        client.cmd('set_duration', id=job_id, duration=duration)
+    except client.ServiceDown:
+        return True
+    rate = size / float(duration)
+    dlg = xbmcgui.DialogProgress()
+    dlg.create('Play when ready', short(name))
+    samples = []
+    started = time.time()
+    safe_since = None
+    try:
+        while not dlg.iscanceled():
+            try:
+                st = client.status(wait=2)
+            except client.ServiceDown:
+                return True
+            job = next((j for j in st['jobs'] if j['id'] == job_id), None)
+            if job is None:
+                return False
+            if job['status'] == 'done':
+                return True
+            now = time.time()
+            written = job.get('written') or 0
+            samples.append((now, written))
+            while len(samples) > 2 and now - samples[0][0] > 60:
+                samples.pop(0)
+            measured = (written - samples[0][1]) / (now - samples[0][0]) if now - samples[0][0] >= 8 else None
+            speeds = [v for v in (measured, st.get('line_speed')) if v]
+            speed = min(speeds) if speeds else None
+            wait = playsafe.safe_wait(size, written, duration, speed)
+            lines = [short(name),
+                     '%s of %s downloaded  ·  %s' % (common.human_gb(written), common.human_gb(size),
+                                                     common.human_speed(speed or job.get('speed') or 0)),
+                     'The film plays about %s for %s.' % (common.human_speed(rate), common.human_eta(duration))]
+            if wait is None:
+                lines.append('Measuring how fast the line keeps up...')
+            elif wait <= 0:
+                lines.append('[COLOR springgreen]Starting...[/COLOR]')
+            else:
+                lines.append('Starts in about [B]%s[/B], then plays without pausing.' % common.human_eta(wait))
+            total = max(1.0, (now - started) + (wait or 0))
+            dlg.update(int(min(100, (now - started) * 100 / total)), '[CR]'.join(lines))
+            if wait is not None and wait <= 0:
+                safe_since = safe_since or now
+                if now - safe_since >= 2:
+                    return True
+            else:
+                safe_since = None
+            xbmc.sleep(1000)
+    finally:
+        dlg.close()
+    picked = DIALOG.select(short(name), ['Start now anyway (it will pause when it catches up)',
+                                         'Keep downloading, play later'])
+    return picked == 0
+
+
+def action_playsafe():
+    """'Play now' on a download in the list: wait until it can play through, then play."""
+    job = client.jobs_by_id(wait=3).get(ARGS['id'])
+    if not job:
+        return
+    if job['status'] != 'done':
+        client.cmd('start_now', id=job['id'])
+        if not wait_until_safe(job['id'], job['name'], job['size']):
+            return
+    xbmc.executebuiltin(play_cmd(action='playjob', id=job['id']))
 
 
 def action_playjob():
@@ -1299,15 +1416,15 @@ def downloads():
         ctx = []
         if st == 'downloading':
             ctx += [('Show progress', run(action='progress', id=jid)),
-                    ('Play now', play_cmd(action='playjob', id=jid)),
+                    ('Play now', run(action='playsafe', id=jid)),
                     ('Pause', run(action='job', cmd='pause', id=jid))]
         elif st == 'queued':
             ctx += [('Start now', run(action='job', cmd='start_now', id=jid)),
-                    ('Play now', play_cmd(action='playjob', id=jid)),
+                    ('Play now', run(action='playsafe', id=jid)),
                     ('Pause', run(action='job', cmd='pause', id=jid))]
         else:
             ctx += [('Resume' if st == 'paused' else 'Retry', run(action='job', cmd='resume', id=jid)),
-                    ('Play now', play_cmd(action='playjob', id=jid))]
+                    ('Play now', run(action='playsafe', id=jid))]
         ctx.append(('Cancel and delete partial file', run(action='job', cmd='cancel', id=jid, confirm=1)))
         li.addContextMenuItems(ctx + common_ctx)
         add(li, url(action='jobmenu', id=jid), folder=False)
@@ -1337,7 +1454,8 @@ def action_jobmenu():
     if what == 'progress':
         return progress_window(job['id'])
     if what == 'play':
-        return xbmc.executebuiltin(play_cmd(action='playjob', id=job['id']))
+        ARGS['id'] = job['id']
+        return action_playsafe()
     ARGS.update(cmd=what, id=job['id'], confirm='1')
     action_job()
 
@@ -1970,6 +2088,8 @@ def main():
             action_playdisc()
         elif action == 'delete_disc':
             action_delete_disc()
+        elif action == 'playsafe':
+            action_playsafe()
         elif action == 'playjob':
             action_playjob()
         elif action == 'download':

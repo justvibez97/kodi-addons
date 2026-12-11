@@ -78,7 +78,7 @@ settings and downloads carry over.
 
 | You want to… | Do this |
 | --- | --- |
-| Watch now, keep it afterwards | Select the video → **Play now** |
+| Watch now, keep it afterwards | Select the video → **Play now**. On a line slower than the video, it shows how long until it can play without pausing, starts then, and pauses once (with a notice) if the download falls behind |
 | Watch without keeping it, buffered ahead | Select → **Stream with buffer (video not saved)**; pause (or bring up the controls) to see how much is buffered ahead |
 | Start a long video with a full buffer | Select (or long-press) → **Pre-buffer (fill the stream buffer now)**; follow it in the corner bar or at the top of **Downloads**, then select it there (or **Stream with buffer**) to play |
 | Go on with a buffered video later | Just stop. Its buffer stays (top of **Downloads**: *stopped at …*); select it there, or **Stream with buffer** again → **Resume from …** |

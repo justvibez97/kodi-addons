@@ -108,15 +108,28 @@ class Connection(object):
         self.key = None
         self.resp = None
         self.gen = 0            # bumped by the engine to make every connection start fresh
+        # The socket itself: http.client lets go of it when a reply says "Connection: close"
+        # (Real-Debrid's always do), and closing then waits for any read in progress, which a
+        # stalled server can hold for a long time. Shutting the socket down ends such a read now.
+        self.raw = None
 
     def close(self):
         conn, self.conn, self.resp = self.conn, None, None
-        if conn is not None:
+        raw, self.raw = self.raw, None
+        for sock in (raw, conn.sock if conn is not None else None):
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        if raw is not None:
+            # On Windows a shutdown doesn't wake a read already waiting; closing the handle
+            # does. (A reply's file object keeps the socket "open" for close(), hence _real_close.)
             try:
-                if conn.sock is not None:
-                    conn.sock.shutdown(socket.SHUT_RDWR)
+                getattr(raw, '_real_close', raw.close)()
             except OSError:
                 pass
+        if conn is not None:
             try:
                 conn.close()
             except Exception:
@@ -145,6 +158,7 @@ class Connection(object):
             try:
                 # Local reference: stop() may close self.conn from another thread.
                 conn.request('GET', path, headers=headers)
+                self.raw = conn.sock
                 self.resp = conn.getresponse()
                 return self.resp
             except (http.client.HTTPException, OSError, AttributeError) as exc:

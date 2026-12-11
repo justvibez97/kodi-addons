@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """Background service: download queue, progress bar, local player server."""
 import os
+import re
 import sys
+import time
+import urllib.parse
 import uuid
 
 import xbmc
@@ -9,7 +12,7 @@ import xbmcgui
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resources', 'lib'))
 
-from pmdl import common  # noqa: E402
+from pmdl import common, playsafe  # noqa: E402
 from pmdl.manager import Manager  # noqa: E402
 from pmdl.server import LocalServer  # noqa: E402
 
@@ -142,6 +145,88 @@ def announce(kind, job, player, jobs=()):
     common.notify(job['name'], 'Download complete', 5000)
 
 
+class Guard(object):
+    """While a file plays as it downloads: pause before playback catches up, resume when it can play on.
+
+    Catching up means Kodi stalls and restarts every few seconds (the "stutter").
+    One pause with a reason, until enough is downloaded again, is better. Only
+    for "Play now" (stream URLs of the add-on); the user resuming by hand wins.
+    """
+
+    def __init__(self):
+        self.job_id = None
+        self.paused_by_us = False
+        self.hold_off = 0.0
+        self.samples = []
+        self.told = 0.0
+
+    def speed(self, now, written):
+        self.samples.append((now, written))
+        while len(self.samples) > 2 and now - self.samples[0][0] > 60:
+            self.samples.pop(0)
+        t0, w0 = self.samples[0]
+        return (written - w0) / (now - t0) if now - t0 >= 10 else None
+
+    def check(self, manager, player, playing):
+        m = re.search(r'/stream/([^/]+)/', playing or '')
+        job_id = urllib.parse.unquote(m.group(1)) if m else None
+        if job_id != self.job_id:
+            self.__init__()
+            self.job_id = job_id
+        if job_id is None:
+            return
+        job = manager.jobs.get(job_id)
+        if not job or not job.get('duration') or not common.setting_bool('play_when_safe'):
+            return
+        src = manager.stream_source(job_id)
+        if src is None:
+            return
+        now = time.time()
+        written = src.written()
+        if job['status'] == 'done' or written >= job['size']:
+            if self.paused_by_us and xbmc.getCondVisibility('Player.Paused'):
+                player.pause()
+            self.paused_by_us = False
+            return
+        size, duration = job['size'], job['duration']
+        read = (manager.served.get(job_id) or (0, 0))[0]
+        ahead = playsafe.ahead_seconds(size, duration, written, read) or 0
+        measured = self.speed(now, written)
+        steady = manager.line_speed()
+        speeds = [v for v in (measured, steady) if v]
+        speed = min(speeds) if speeds else None
+        paused = xbmc.getCondVisibility('Player.Paused')
+        try:
+            position = player.getTime()
+        except RuntimeError:
+            return
+        if self.paused_by_us:
+            if not paused:
+                self.paused_by_us = False           # resumed by hand: leave it to the viewer for a while
+                self.hold_off = now + 120
+                return
+            wait = playsafe.safe_wait(size, written, duration, speed, position)
+            if wait is not None and wait <= 0 and ahead >= playsafe.LEAD:
+                player.pause()                      # toggles: playback goes on
+                self.paused_by_us = False
+                common.notify('Enough is downloaded again.', 'Playing on', 3000)
+            elif now - self.told > 60:
+                self.told = now
+                common.notify('Resumes in about %s.' % common.human_eta(wait) if wait else 'Measuring the speed...',
+                              'Waiting for the download', 6000)
+            return
+        if paused or now < self.hold_off or ahead >= playsafe.LOW:
+            return
+        player.pause()
+        self.paused_by_us = True
+        self.told = now
+        wait = playsafe.safe_wait(size, written, duration, speed, position)
+        common.notify('The download fell behind playback. Resumes in about %s.' % common.human_eta(wait)
+                      if wait else 'The download fell behind playback.', 'Paused to download ahead', 8000)
+        common.log('%s: paused playback at %ds, %.0f s left downloaded ahead, download at %s' % (
+            job['name'], position, ahead, common.human_speed(speed)))
+
+
 def viewing_downloads():
     path = xbmc.getInfoLabel('Container.FolderPath')
     return path.startswith(DOWNLOADS_PATH) and not xbmc.getCondVisibility(
@@ -151,6 +236,7 @@ def viewing_downloads():
 def main():
     monitor = xbmc.Monitor()
     player = xbmc.Player()
+    guard = Guard()
     manager = Manager()
     token = _token()
     server = LocalServer(manager, token, common.setting_int('server_port', 52770))
@@ -178,6 +264,10 @@ def main():
                                   'Pre-buffer ready: %s' % name, 6000)
                 else:
                     common.notify(detail, 'Pre-buffer failed: %s' % name, 8000)
+            try:
+                guard.check(manager, player, playing)
+            except Exception as exc:          # never let the guard stop the service
+                common.log('playback guard: %s' % exc)
             jobs = manager.snapshot()
             buffers = manager.buffer_snapshot()
 
