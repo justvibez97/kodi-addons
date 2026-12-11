@@ -1356,14 +1356,19 @@ def action_rd_account():
     DIALOG.ok('Real-Debrid account', '[CR]'.join(lines))
 
 
+MIN_ADVISED = 8
+
+
 def speedtest_advice(results, current):
     """Pick a connection count from [(connections, bytes/s)] and explain it."""
     top = max(sp for _n, sp in results)
     speeds = dict(results)
-    # Keep at least 4 connections: with fewer, nothing can take over from one
-    # that slows down. Among those within 5% of the fastest, prefer the current
-    # setting, then the smallest.
-    good = [n for n, sp in results if n >= 4 and sp >= top * 0.95]
+    # Keep at least 8 connections. On a free line 4 and 8 are equally fast, but
+    # when the line is busy (other traffic, or a congested route to the server)
+    # each connection gets less, and 8 got ~40% more than 4 (measured
+    # 2026-12-11: 4 = 12-14 MB/s, 8 = 19.8, 12 and 16 no better). Among those
+    # within 5% of the fastest, prefer the current setting, then the smallest.
+    good = [n for n, sp in results if n >= MIN_ADVISED and sp >= top * 0.95]
     if not good:
         good = [max(results, key=lambda r: r[1])[0]]
     pick = current if current in good else min(good)
@@ -1372,6 +1377,8 @@ def speedtest_advice(results, current):
                    % (top * 8 / 1e6))
     else:
         verdict = 'Fastest: %d connections, %d Mbit/s.' % (pick, speeds.get(pick, top) * 8 / 1e6)
+    if current < MIN_ADVISED <= pick:
+        verdict += ' At least %d keeps downloads faster when the line is busy.' % MIN_ADVISED
     return pick, verdict
 
 
