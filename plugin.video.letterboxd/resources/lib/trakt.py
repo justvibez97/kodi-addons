@@ -16,13 +16,8 @@ class TraktNotConnected(Exception):
     """script.trakt isn't authorised on this device (or its sign-in expired)."""
 
 
-def get_watchlist(page=1, page_size=20):
-    """
-    One page of the user's Trakt movie watchlist, in the order set on Trakt.
-
-    Returns (films, has_next). Each film carries Trakt's exact TMDb and IMDb
-    IDs, so it is looked up by ID rather than by title.
-    """
+def _watchlist_page(page, limit):
+    """One page of the Trakt movie watchlist: (films, page_count)."""
     token = _get_trakt_access_token()
     if not token:
         raise TraktNotConnected()
@@ -35,7 +30,7 @@ def get_watchlist(page=1, page_size=20):
             "trakt-api-key":     _deobfuscate(_CLIENT_ID_DATA),
             "Content-Type":      "application/json",
         },
-        params={"page": page, "limit": page_size},
+        params={"page": page, "limit": limit},
         timeout=30,
     )
     if resp.status_code == 401:
@@ -64,4 +59,24 @@ def get_watchlist(page=1, page_size=20):
         page_count = int(resp.headers.get("X-Pagination-Page-Count") or page)
     except ValueError:
         page_count = page
+    return films, page_count
+
+
+def get_watchlist(page=1, page_size=20):
+    """
+    One page of the user's Trakt movie watchlist, in the order set on Trakt.
+
+    Returns (films, has_next). Each film carries Trakt's exact TMDb and IMDb
+    IDs, so it is looked up by ID rather than by title.
+    """
+    films, page_count = _watchlist_page(page, page_size)
     return films, page < page_count
+
+
+def get_full_watchlist(max_pages=20):
+    """The whole Trakt movie watchlist (100 per request), in the order set on Trakt."""
+    films, page_count = _watchlist_page(1, 100)
+    for page in range(2, min(page_count, max_pages) + 1):
+        more, _ = _watchlist_page(page, 100)
+        films.extend(more)
+    return films

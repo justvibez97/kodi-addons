@@ -494,10 +494,11 @@ class TMDBClient:
             return None
         return entry.get("data")
 
-    def _set_entry(self, key, data):
+    def _set_entry(self, key, data, save=True):
         with self._cache_lock:
             self._cache[key] = {"ts": time.time(), "data": data}
-        self._save_cache()
+        if save:
+            self._save_cache()
 
     def _by_id(self, tmdb_id):
         """Film details for an exact TMDb ID, in the same shape as _search()."""
@@ -527,12 +528,13 @@ class TMDBClient:
             "year":        release[:4] if release[:4].isdigit() else "",
         }
 
-    def letterboxd_slug_for(self, tmdb_id):
+    def letterboxd_slug_for(self, tmdb_id, save=True):
         """
         The Letterboxd slug for a TMDb ID, from letterboxd.com/tmdb/<id>/ (which
         redirects to the film's page). Lets Trakt items get the Letterboxd rating
         and work with the "watched on Letterboxd" filter. Cached; "" when
-        Letterboxd has no such film.
+        Letterboxd has no such film. save=False leaves the cache file write to
+        the caller (one write after a batch instead of one per film).
         """
         key = f"lbslug|{tmdb_id}"
         cached = self._get_entry(key)
@@ -553,7 +555,7 @@ class TMDBClient:
             slug = ""
         else:
             return ""   # blocked or unexpected: don't cache
-        self._set_entry(key, slug)
+        self._set_entry(key, slug, save=save)
         return slug
 
     def _load_cache(self):

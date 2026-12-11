@@ -4,7 +4,10 @@ plugin.video.letterboxd — main entry point.
 URL routing: plugin://plugin.video.letterboxd/?mode=<mode>&<extra params>
 """
 import json
+import os
+import re
 import sys
+import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
@@ -264,6 +267,7 @@ def show_main_menu():
     items = [
         ("Letterboxd Watchlist", url_for("watchlist"),       "DefaultVideoPlaylists.png"),
         ("Trakt Watchlist",      url_for("trakt_watchlist"), "DefaultVideoPlaylists.png"),
+        ("Combined Watchlist",   url_for("combined_watchlist"), "DefaultVideoPlaylists.png"),
         ("Browse Lists",  url_for("public_lists"),  "DefaultVideoPlaylists.png"),
         ("Diary",         url_for("diary"),          "DefaultRecentlyAddedMovies.png"),
         ("My Lists",      url_for("lists"),          "DefaultVideoPlaylists.png"),
@@ -324,6 +328,166 @@ def show_trakt_watchlist():
     _append_next("trakt_watchlist", current_page, has_next)
     xbmcplugin.setContent(HANDLE, "movies")
     xbmcplugin.setPluginCategory(HANDLE, "Trakt Watchlist")
+    end_of_directory(HANDLE)
+
+
+# The combined list is built once when page 1 opens and kept on disk, so the
+# next pages are cut from the same list instead of fetching both again.
+_COMBINED_CACHE = _ADDON_DATA + "combined_watchlist.json"
+_COMBINED_TTL = 6 * 60 * 60
+
+
+def _cap(text):
+    return text[:1].upper() + text[1:]
+
+
+def _norm_title(name):
+    return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
+
+
+def _letterboxd_watchlist_all(client, max_pages=30):
+    films, page = [], 1
+    while True:
+        batch, has_next = client.get_watchlist(page=page, page_size=page_size())
+        films.extend(batch)
+        if not has_next or page >= max_pages:
+            return films
+        page += 1
+
+
+def _build_combined_watchlist():
+    """
+    Both watchlists as one list, each film once. Returns (films, note): note
+    says which list couldn't be read, or is "" when both were. Raises when
+    neither could be read.
+
+    Order: the two lists alternate, each keeping its own order, so the top of
+    both shows first. A Trakt film already on the Letterboxd watchlist is left
+    out; it is matched by its Letterboxd page (found from its TMDb ID), or by
+    title and year when that page can't be looked up right now.
+    """
+    from resources.lib import trakt
+
+    def letterboxd():
+        client, _ = get_client()
+        if client is None:
+            raise RuntimeError("no Letterboxd username in Settings")
+        return _letterboxd_watchlist_all(client)
+
+    lb_films = trakt_films = None
+    lb_problem = trakt_problem = ""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        lb_job = pool.submit(letterboxd)
+        trakt_job = pool.submit(trakt.get_full_watchlist)
+        try:
+            lb_films = lb_job.result()
+        except Exception as exc:
+            log(f"Combined watchlist, Letterboxd: {exc}", xbmc.LOGERROR)
+            lb_problem = "your Letterboxd watchlist couldn't be loaded"
+        try:
+            trakt_films = trakt_job.result()
+        except trakt.TraktNotConnected:
+            trakt_problem = "Trakt isn't connected on this device"
+        except Exception as exc:
+            log(f"Combined watchlist, Trakt: {exc}", xbmc.LOGERROR)
+            trakt_problem = "your Trakt watchlist couldn't be loaded"
+
+    if lb_films is None and trakt_films is None:
+        raise RuntimeError(f"{_cap(lb_problem)}, and {trakt_problem}.")
+    note = ""
+    if lb_films is None:
+        note = f"{_cap(lb_problem)}. Showing your Trakt watchlist only."
+    elif trakt_films is None:
+        note = f"{_cap(trakt_problem)}. Showing your Letterboxd watchlist only."
+    lb_films = lb_films or []
+    trakt_films = trakt_films or []
+
+    # Find each Trakt film's Letterboxd page (cached after the first time).
+    if trakt_films:
+        tmdb = get_tmdb()
+
+        def resolve(film):
+            if film.get("tmdb_id"):
+                film["id"] = tmdb.letterboxd_slug_for(film["tmdb_id"], save=False)
+            return film
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            list(pool.map(resolve, trakt_films))
+        tmdb._save_cache()
+
+    lb_slugs = {f["id"] for f in lb_films if f.get("id")}
+    lb_title_years = {(_norm_title(f.get("name")), str(f.get("year")))
+                      for f in lb_films if f.get("year")}
+    trakt_only, seen = [], set()
+    for film in trakt_films:
+        title_year = (_norm_title(film.get("name")), str(film.get("year")))
+        if film.get("id"):
+            if film["id"] in lb_slugs:
+                continue
+        elif title_year in lb_title_years:
+            continue
+        key = film.get("tmdb_id") or film.get("id") or title_year
+        if key in seen:
+            continue
+        seen.add(key)
+        trakt_only.append(film)
+
+    combined = []
+    for i in range(max(len(lb_films), len(trakt_only))):
+        if i < len(lb_films):
+            combined.append(lb_films[i])
+        if i < len(trakt_only):
+            combined.append(trakt_only[i])
+    log(f"Combined watchlist: {len(lb_films)} Letterboxd + {len(trakt_films)} Trakt "
+        f"-> {len(combined)} films", xbmc.LOGINFO)
+    return combined, note
+
+
+def _load_combined_cache():
+    try:
+        with open(_COMBINED_CACHE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if time.time() - data.get("ts", 0) < _COMBINED_TTL:
+            return data.get("films")
+    except Exception:
+        pass
+    return None
+
+
+def _save_combined_cache(films):
+    try:
+        os.makedirs(os.path.dirname(_COMBINED_CACHE), exist_ok=True)
+        with open(_COMBINED_CACHE, "w", encoding="utf-8") as f:
+            json.dump({"ts": time.time(), "films": films}, f)
+    except Exception as exc:
+        log(f"Combined watchlist: couldn't save the list: {exc}", xbmc.LOGWARNING)
+
+
+def show_combined_watchlist():
+    """The Letterboxd and Trakt watchlists as one list, without duplicates."""
+    current_page = int(param("page", 1))
+    films = _load_combined_cache() if current_page > 1 else None
+    if films is None:
+        try:
+            films, note = _build_combined_watchlist()
+        except Exception as exc:
+            notify_error("Combined Watchlist", str(exc))
+            log(f"Combined watchlist: {exc}", xbmc.LOGERROR)
+            end_of_directory(HANDLE, False)
+            return
+        _save_combined_cache(films)
+        if note:
+            notify("Combined Watchlist", note)
+
+    if not films and current_page == 1:
+        notify("Combined Watchlist", "Both watchlists are empty.")
+
+    size = page_size()
+    start = (current_page - 1) * size
+    _enrich_and_add(films[start:start + size])
+    _append_next("combined_watchlist", current_page, start + size < len(films))
+    xbmcplugin.setContent(HANDLE, "movies")
+    xbmcplugin.setPluginCategory(HANDLE, "Combined Watchlist")
     end_of_directory(HANDLE)
 
 
@@ -818,6 +982,7 @@ _ROUTES = {
     "main":              show_main_menu,
     "watchlist":         show_watchlist,
     "trakt_watchlist":   show_trakt_watchlist,
+    "combined_watchlist": show_combined_watchlist,
     "diary":             show_diary,
     "lists":             show_lists,
     "list_entries":      show_list_entries,
