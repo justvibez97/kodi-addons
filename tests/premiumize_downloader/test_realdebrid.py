@@ -282,7 +282,7 @@ try:
 
     print('\n14. premiumize still works next to it')
     pm = listing(default.cloud)
-    check(labels(pm) == ['Movies', 'Shows', 'Readme.txt'] or labels(pm)[:2] == ['Movies', 'Shows'],
+    check('Movies' in labels(pm) and 'Shows' in labels(pm),
           'premiumize root: %s' % labels(pm))
 finally:
     if mgr:

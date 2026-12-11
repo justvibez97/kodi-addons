@@ -388,6 +388,11 @@ class Manager(object):
                     'subs': it.get('subs') or [], 'sub_paths': [], 'retries': 0, 'retry_at': None,
                     'cloud_path': it.get('cloud_path', ''), 'src_link': it.get('src_link'),
                 }
+                if it.get('disc'):
+                    # A stream of a Blu-ray/DVD disc folder: which disc, and where it lives on the drive.
+                    disc = dict(it['disc'])
+                    disc['root'] = os.path.join(root, common.safe_rel(disc.get('rel') or []))
+                    self.jobs[job_id]['disc'] = disc
                 self.jobs[job_id]['written'] = self._part_size(self.jobs[job_id])
                 prio += 1
                 added.append(job_id)

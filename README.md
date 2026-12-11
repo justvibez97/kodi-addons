@@ -89,6 +89,7 @@ settings and downloads carry over.
 | Pause / resume / cancel | **Downloads** → select the item |
 | Watch a downloaded file | Select it in your cloud (marked *downloaded*) or in **Downloads** |
 | A whole Real-Debrid torrent | Long-press the torrent → **Download whole torrent** |
+| A Blu-ray / DVD disc folder (premiumize) | Long-press → **Download whole folder**, then **Downloads → Play disc** once it is all on the drive |
 | Delete a downloaded video | Long-press → **Delete from device and cloud**: it goes from both |
 | Delete a cloud folder or torrent | Long-press → **Delete from premiumize cloud** / **Delete torrent from Real-Debrid**: copies downloaded from it go too |
 

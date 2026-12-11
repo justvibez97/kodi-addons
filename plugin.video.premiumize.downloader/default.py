@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 
 import xbmc
 import xbmcgui
@@ -273,6 +274,17 @@ def file_context(entry, fid, path, job):
     return ctx
 
 
+def disc_menu(jobs, cloud_id):
+    """'Play disc' for a cloud folder whose disc is fully on the drive."""
+    parts = [j for j in jobs.values() if (j.get('disc') or {}).get('cloud_id') == cloud_id]
+    if parts and all(j['status'] == 'done' and os.path.exists(j['dest']) for j in parts):
+        root = parts[0]['disc']['root']
+        if disc_index(root):
+            return [('Play disc (downloaded)', play_cmd(action='playdisc', root=root,
+                                                         name=parts[0]['disc'].get('name') or ''))]
+    return []
+
+
 def list_entries(entries, fid, path, jobs, show_folders=True):
     show_all = common.setting_bool('show_all_files')
     ask = common.setting_int('click_action', 0) == 0
@@ -286,6 +298,7 @@ def list_entries(entries, fid, path, jobs, show_folders=True):
             li = item(e['name'], 'DefaultFolder.png')
             li.addContextMenuItems([
                 ('Download whole folder', run(action='download_folder', id=e['id'], path=sub_path)),
+                ] + disc_menu(jobs, e['id']) + [
                 ('Delete from premiumize cloud', run(action='cloud_delete', kind='folder', id=e['id'],
                                                      name=e['name'], path=sub_path))])
             add(li, url(action='cloud', id=e['id'], path=sub_path))
@@ -706,18 +719,55 @@ def action_download():
     enqueue([it])
 
 
+DISC_DIRS = ('bdmv', 'video_ts')          # a folder holding one of these is a Blu-ray / DVD disc
+DISC_SMALL = 64 * 1024 * 1024              # disc files below this (index, playlists, menus) come at once
+
+
+def is_disc(entries):
+    return any(e.get('type') == 'folder' and e['name'].lower() in DISC_DIRS for e in entries)
+
+
+def disc_index(root):
+    """The file Kodi opens to play a disc folder on the drive, or None."""
+    for rel in (('BDMV', 'index.bdmv'), ('VIDEO_TS', 'VIDEO_TS.IFO')):
+        path = os.path.join(root, *rel)
+        if os.path.exists(path):
+            return path
+    return None
+
+
 def action_download_folder():
     prem = api()
     root_path = ARGS.get('path', '')
-    found = []
+    found, small, discs = [], [], []
     progress = xbmcgui.DialogProgress()
     progress.create('Download folder', 'Looking through %s...' % (root_path or 'the folder'))
+
+    def take_disc(fid, rel, disc, sub):
+        """Every file of a disc folder: big streams are queued, the rest is fetched at once."""
+        for e in prem.folder_list(fid).get('content') or []:
+            if progress.iscanceled():
+                return
+            if e.get('type') == 'folder':
+                take_disc(e['id'], rel, disc, sub + [e['name']])
+            elif (e.get('size') or 0) >= DISC_SMALL or common.is_video(e['name'], e.get('mime_type')):
+                it = build_item(e, rel + sub, [])
+                it['disc'] = disc
+                found.append(it)
+            else:
+                small.append({'rel': rel + sub, 'name': e['name'], 'size': int(e.get('size') or 0),
+                              'link': e.get('link') or e.get('directlink')})
 
     def walk(fid, rel):
         if progress.iscanceled():
             return
         entries, extra = folder_with_subs(prem, fid)
         progress.update(0, 'Looking through %s...[CR]%d videos so far' % ('/'.join(rel), len(found)))
+        if is_disc(entries):
+            name = rel[-1] if rel else 'disc'
+            discs.append(name)
+            take_disc(fid, rel, {'rel': list(rel), 'name': name, 'cloud_id': fid, 'service': 'pm'}, [])
+            return
         for e in entries:
             if e.get('type') == 'file' and common.is_video(e['name'], e.get('mime_type')):
                 found.append(build_item(e, rel, entries, extra))
@@ -734,7 +784,57 @@ def action_download_folder():
     progress.close()
     if canceled:
         return
-    confirm_and_enqueue(found, 'Download folder')
+    if not discs:
+        return confirm_and_enqueue(found, 'Download folder')
+    download_discs(found, small, discs)
+
+
+def download_discs(found, small, discs):
+    """Fetch the small files of the disc(s) now, then queue the streams."""
+    title = 'Download disc' if len(discs) == 1 else 'Download discs'
+    total = sum(i['size'] for i in found) + sum(f['size'] for f in small)
+    folder = ensure_root()
+    if not folder:
+        return
+    what = ('the disc "%s"' % short(discs[0])) if len(discs) == 1 else '%d discs' % len(discs)
+    others = len([i for i in found if not i.get('disc')])
+    if others:
+        what += ' and %s' % _plural(others, 'other video')
+    if not DIALOG.yesno(title, 'Download %s (%s)?[CR]To %s (%s)[CR]Once it is all on the drive, Downloads '
+                        'offers "Play disc".' % (what, common.human_gb(total), folder, storage.describe(folder))):
+        return
+    if not confirm_space(folder, found + [{'size': f['size']} for f in small]):
+        return
+    dlg = xbmcgui.DialogProgress()
+    dlg.create(title, 'Fetching the disc\'s index, playlists and menus...')
+    try:
+        for n, f in enumerate(small):
+            if dlg.iscanceled():
+                return
+            dlg.update(int(n * 100 / max(1, len(small))), 'Fetching the disc\'s index, playlists and menus...'
+                       '[CR]%d of %d files' % (n + 1, len(small)))
+            dest = os.path.join(folder, common.safe_rel(f['rel']), common.safe_name(f['name']))
+            if os.path.exists(dest) and os.path.getsize(dest) == f['size']:
+                continue
+            fetch_small(f['link'], dest)
+    except Exception as exc:
+        return DIALOG.ok(title, 'Could not fetch the disc\'s files (%s). Nothing was queued; try again.' % exc)
+    finally:
+        dlg.close()
+    enqueue(found)
+
+
+def fetch_small(link, dest):
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    req = urllib.request.Request(link, headers={'User-Agent': engine.USER_AGENT})
+    tmp = dest + '.part'
+    with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, 'wb') as out:
+        while True:
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+    os.replace(tmp, dest)
 
 
 def confirm_and_enqueue(found, title):
@@ -935,6 +1035,65 @@ def action_choose():
     xbmc.executebuiltin('PlayMedia(%s)' % url(action='play', **params))
 
 
+def action_playdisc():
+    """Play a disc folder from the drive the way Kodi plays a real disc (its index file)."""
+    index = disc_index(ARGS['root'])
+    if not index:
+        DIALOG.ok(ARGS.get('name') or 'Disc', 'This disc is no longer on the drive.')
+        return cancel_resolve()
+    resolve(index, ARGS.get('name') or os.path.basename(ARGS['root']))
+
+
+def _remove_disc_folder(root):
+    """Delete a disc's folder from the drive: only inside the download folder, only a disc."""
+    import shutil
+    base = os.path.normpath(xbmcvfs.translatePath(common.setting('download_path') or ''))
+    root = os.path.normpath(root)
+    if not base or not root.startswith(base + os.sep) or not os.path.isdir(root):
+        return
+    names = [n.lower() for n in os.listdir(root)]
+    if names and not any(d in names for d in DISC_DIRS):
+        return                              # not a disc folder: leave it alone
+    for _attempt in range(10):              # a cancelled stream may still be closing its file
+        shutil.rmtree(root, ignore_errors=True)
+        if not os.path.exists(root):
+            return
+        xbmc.sleep(500)
+
+
+def action_delete_disc():
+    """Delete a whole disc from this device and from the cloud (a disc is only useful whole)."""
+    root = ARGS['root']
+    jobs = client.jobs_by_id(wait=3)
+    parts = [j for j in jobs.values() if (j.get('disc') or {}).get('root') == root]
+    if not parts:
+        return
+    disc = parts[0]['disc']
+    name = disc.get('name') or os.path.basename(root)
+    size = sum(j['size'] for j in parts)
+    title = 'Delete disc'
+    lines = ['Delete the disc "%s" (%s) from this device and from your premiumize cloud?' % (
+        short(name), common.human_gb(size))]
+    unfinished = [j for j in parts if j['status'] != 'done']
+    if unfinished:
+        lines.append('[COLOR orange]%s %s cancelled.[/COLOR]' % (
+            _plural(len(unfinished), 'unfinished download'), 'is' if len(unfinished) == 1 else 'are'))
+    if not DIALOG.yesno(title, '[CR]'.join(lines), nolabel='Keep', yeslabel='Delete'):
+        return
+    if disc.get('cloud_id'):
+        try:
+            api().delete_folder(disc['cloud_id'])
+        except ApiError as exc:
+            if not _cloud_gone(exc):
+                return DIALOG.ok(title, '%s[CR]Nothing was deleted from this device.' % exc)
+    done = [j for j in parts if j['status'] == 'done']
+    _remove_local([j for j in done if os.path.exists(j['dest'])], unfinished,
+                  [j for j in done if not os.path.exists(j['dest'])])
+    _remove_disc_folder(root)
+    common.notify('Deleted: %s' % short(name))
+    xbmc.executebuiltin('Container.Refresh')
+
+
 def action_playjob():
     """Play a queued/downloading job from the Downloads list."""
     job = client.jobs_by_id(wait=3).get(ARGS['id'])
@@ -954,7 +1113,43 @@ def action_playjob():
 
 # ======================================================================= downloads list
 
+def discs_of(jobs):
+    """[(disc, its jobs)] for the discs among the downloads, in queue order."""
+    out, seen = [], {}
+    for job in jobs:
+        disc = job.get('disc')
+        if not disc:
+            continue
+        if disc['root'] not in seen:
+            seen[disc['root']] = (disc, [])
+            out.append(seen[disc['root']])
+        seen[disc['root']][1].append(job)
+    return out
+
+
+def disc_entry(disc, parts):
+    name = disc.get('name') or os.path.basename(disc['root'])
+    done = [j for j in parts if j['status'] == 'done' and os.path.exists(j['dest'])]
+    size = sum(j['size'] for j in parts)
+    ctx = [('Delete disc from device and cloud', run(action='delete_disc', root=disc['root']))]
+    if len(done) == len(parts) and disc_index(disc['root']):
+        li = item('[B]Play disc:[/B] %s' % name, 'DefaultVideo.png', common.human_gb(size),
+                  '%s[CR]%d streams, %s[CR]%s' % (name, len(parts), common.human_gb(size), disc['root']))
+        li.addContextMenuItems(ctx)
+        li.setProperty('IsPlayable', 'true')
+        add(li, url(action='playdisc', root=disc['root'], name=name), folder=False)
+        return
+    have = sum(j['size'] if j['status'] == 'done' else j.get('have', 0) for j in parts)
+    li = item('[COLOR deepskyblue][disc %d%%][/COLOR]  %s  [COLOR grey](%d of %d streams)[/COLOR]' % (
+        have * 100 / max(size, 1), name, len(done), len(parts)), 'DefaultFolder.png', common.human_gb(size),
+        'Play disc appears here once all %d streams are on the drive.' % len(parts))
+    li.addContextMenuItems(ctx)
+    add(li, url(action='progress'), folder=False)
+
+
 def job_label(job):
+    if job.get('disc'):
+        job = dict(job, name='%s  ·  %s' % (short(job['disc'].get('name') or '', 30), job['name']))
     st = job['status']
     size = job['size'] or 1
     pct = job.get('have', 0) * 100.0 / size
@@ -1079,6 +1274,8 @@ def downloads():
     if not jobs and not pre:
         add(item('Nothing here yet. Pick a video in your cloud to download it.', 'DefaultIconInfo.png'),
             common.PLUGIN)
+    for disc, parts in discs_of(jobs):
+        disc_entry(disc, parts)
     for job in jobs:
         label, right = job_label(job)
         st = job['status']
@@ -1505,6 +1702,10 @@ def action_delete():
     """Delete one file from this device and from the cloud together (asks first)."""
     file_id, name = ARGS['id'], ARGS.get('name') or ARGS['id']
     jobs = client.jobs_by_id(wait=3)
+    disc = (jobs.get(file_id) or {}).get('disc')
+    if disc:
+        ARGS['root'] = disc['root']
+        return action_delete_disc()         # one stream alone would leave a broken disc
     if realdebrid.is_rd(file_id):
         return _delete_rd_file(file_id, name, jobs)
     return _delete_pm_file(file_id, name, jobs)
@@ -1652,6 +1853,8 @@ def action_cloud_delete():
         if not _cloud_gone(exc):
             return DIALOG.ok(title, '%s[CR]Nothing was deleted from this device.' % exc)
     _remove_local(done, unfinished, gone)
+    for root in set((j.get('disc') or {}).get('root') for j in done + unfinished + gone) - {None}:
+        _remove_disc_folder(root)
     common.notify('Deleted from %s: %s' % ('Real-Debrid' if kind == 'torrent' else 'your cloud', short(name)))
     xbmc.executebuiltin('Container.Refresh')
 
@@ -1763,6 +1966,10 @@ def main():
             action_prebuffer()
         elif action == 'buffer_cancel':
             action_buffer_cancel()
+        elif action == 'playdisc':
+            action_playdisc()
+        elif action == 'delete_disc':
+            action_delete_disc()
         elif action == 'playjob':
             action_playjob()
         elif action == 'download':

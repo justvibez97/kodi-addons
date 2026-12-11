@@ -38,6 +38,26 @@ TREE = {
     'e1': ('Show.S01E01.avi', 'fss', 'file', 'video'),
     'e2': ('Show.S01E02.avi', 'fss', 'file', 'video'),
     's3': ('Show.S01E01.en.srt', 'fss', 'file', SRT % b'E01'),
+    # Blu-ray disc folders, laid out like a real one (BDMV + CERTIFICATE)
+    'fdisc': ('Some.Movie.2020.COMPLETE.UHD.BLURAY-GRP', 'root', 'folder', None),
+    'fbdmv': ('BDMV', 'fdisc', 'folder', None),
+    'idx': ('index.bdmv', 'fbdmv', 'file', b'INDX0300' + b'\x00' * 120),
+    'mobj': ('MovieObject.bdmv', 'fbdmv', 'file', b'MOBJ0300' + b'\x00' * 200),
+    'fpl': ('PLAYLIST', 'fbdmv', 'folder', None),
+    'mpls': ('00000.mpls', 'fpl', 'file', b'MPLS0300' + b'\x01' * 300),
+    'fci': ('CLIPINF', 'fbdmv', 'folder', None),
+    'clpi0': ('00000.clpi', 'fci', 'file', b'HDMV0300' + b'\x02' * 400),
+    'clpi1': ('00001.clpi', 'fci', 'file', b'HDMV0300' + b'\x03' * 400),
+    'fst': ('STREAM', 'fbdmv', 'folder', None),
+    'm2ts0': ('00000.m2ts', 'fst', 'file', 'video'),
+    'm2ts1': ('00001.m2ts', 'fst', 'file', 'video'),
+    'fcert': ('CERTIFICATE', 'fdisc', 'folder', None),
+    'certid': ('id.bdmv', 'fcert', 'file', b'BDID0300' + b'\x00' * 50),
+    'fdisc2': ('Other.Film.2019.BLURAY-GRP', 'root', 'folder', None),
+    'fbdmv2': ('BDMV', 'fdisc2', 'folder', None),
+    'idx2': ('index.bdmv', 'fbdmv2', 'file', b'INDX0200' + b'\x00' * 120),
+    'fst2': ('STREAM', 'fbdmv2', 'folder', None),
+    'm2ts2': ('00000.m2ts', 'fst2', 'file', 'video'),
 }
 
 

@@ -116,9 +116,17 @@ def bar_text(jobs, buffers=()):
     return pct, heading, detail
 
 
-def announce(kind, job, player):
+def announce(kind, job, player, jobs=()):
     if kind == 'failed':
         common.notify(job.get('error') or 'Unknown error', 'Download failed: %s' % job['name'], 8000)
+        return
+    disc = job.get('disc')
+    if disc:
+        # A disc is ready when its last stream is: one notice, not one per stream.
+        parts = [j for j in jobs if (j.get('disc') or {}).get('root') == disc['root']]
+        last = max([j.get('finished') or 0 for j in parts] or [0])
+        if parts and all(j['status'] == 'done' for j in parts) and (job.get('finished') or 0) >= last:
+            common.notify('Play it from Downloads > Play disc.', 'Disc ready: %s' % disc.get('name'), 8000)
         return
     mode = common.setting_int('on_complete', 0)
     if mode == 2:
@@ -186,7 +194,7 @@ def main():
 
             while manager.events:
                 kind, job = manager.events.pop(0)
-                announce(kind, job, player)
+                announce(kind, job, player, manager.snapshot())
 
             # Refresh the Downloads list only when a job changes state: every
             # refresh re-runs the plugin, and Kodi shows its busy spinner meanwhile.
