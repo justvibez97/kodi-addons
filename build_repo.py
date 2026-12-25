@@ -5,7 +5,6 @@ import shutil
 import zipfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-LETTERBOXD_SRC = r"C:\Users\iNWFz\AppData\Roaming\Kodi\addons\plugin.video.letterboxd"
 ZIPS_DIR = os.path.join(ROOT, "zips")
 
 # The id stays "repository.letterboxd" so Shields that already have it keep
@@ -16,8 +15,7 @@ REPO_VERSION = "1.0.1"
 
 # (add-on id, folder its zip is built from)
 ADDONS = [
-    # Letterboxd is built from the copy installed in desktop Kodi (where it is edited and tested).
-    ("plugin.video.letterboxd", LETTERBOXD_SRC),
+    ("plugin.video.letterboxd", os.path.join(ROOT, "plugin.video.letterboxd")),
     ("plugin.video.premiumize.downloader", os.path.join(ROOT, "plugin.video.premiumize.downloader")),
 ]
 
