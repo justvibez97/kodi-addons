@@ -19,7 +19,11 @@ How it works
 * A connection with nothing left to fetch takes over the second half of
   the largest remaining segment, so every connection stays busy until
   the last byte and the end of the download doesn't slow to a trickle.
+* A server that takes seconds to answer each request gets fewer, longer
+  requests, sent early: the waiting then overlaps the downloading. An
+  answered request whose bytes don't fit in RAM yet is simply not read.
 """
+import collections
 import errno
 import http.client
 import os
@@ -37,6 +41,9 @@ DRAIN_LIMIT = 512 * 1024      # read and discard up to this much to keep a conne
 REUSE_IDLE = 15.0             # a connection unused for longer than this is opened anew
 STREAM_TIMEOUT = 15           # streaming: give up on a silent connection this soon...
 STREAM_BACKOFF = 5.0          # ...and never wait longer than this before trying again
+SLOW_ANSWER = 1.0             # a server that needs longer than this to answer a request is a slow one
+FULL_RECENTLY = 5.0           # a stream buffer that was full this recently counts as full
+HOLD = 20.0                   # aim: an answered request waits no longer than this for room in RAM
 
 _SSL_CTX = None
 
@@ -643,20 +650,31 @@ STEAL_AFTER = 6.0      # a piece with no data for this long is taken over by an 
 SLOW_FACTOR = 8.0      # ...and so is the head piece when it runs this many times slower than the rest
 
 
+def _median(values):
+    values = sorted(values)
+    return values[len(values) // 2] if values else 0.0
+
+
 class Segment(object):
-    __slots__ = ('start', 'recv', 'end', 'chunks', 'worker', 'last', 'since', 'recv_since')
+    __slots__ = ('start', 'recv', 'end', 'chunks', 'worker', 'last', 'since', 'recv_since', 'answered', 'tries')
 
     def __init__(self, start, end):
         self.start = start      # first byte not yet written to disk
         self.recv = start       # next byte expected from the network
         self.end = end          # exclusive; shrinks when another connection takes the tail
         self.chunks = []
+        self.tries = 0          # times another connection took it over
         self.assigned(None)
 
     def assigned(self, wid):
         self.worker = wid
+        self.answered = False   # the server hasn't replied to this connection's request yet
         self.last = self.since = time.time()
         self.recv_since = self.recv
+
+    def taken(self, wid):
+        self.tries += 1
+        self.assigned(wid)
 
     @property
     def remaining(self):
@@ -727,6 +745,13 @@ class Downloader(object):
         # that come too fast. For them, requests are made long and few.
         self._server_closes = 0
         self.no_keepalive = False
+        # How long the server takes to answer a request, and how fast a connection then receives.
+        self._answers = collections.deque(maxlen=9)
+        self._flows = collections.deque(maxlen=9)
+        self.answer_time = 0.0
+        self._ahead = 0             # bytes that may be asked for beyond what fits in RAM
+        self._rescue = 0.0          # when a waiting connection last left its piece for the head
+        self._sink_full = 0.0       # when the stream buffer on the drive was last seen full
         self._best_speed = 0.0
         self._slow_since = None
         self._last_reconnect = 0.0
@@ -884,10 +909,36 @@ class Downloader(object):
     def _clamp_chunk(self, value):
         # Keep-alive servers: half the buffer in flight, so there is always room
         # for the next piece. Others: the whole buffer, for fewer, longer requests.
-        share = self.connections if self.no_keepalive else 2 * self.connections
-        cap = max(1 * MB, self.max_buffer // share)
-        value = min(max(int(value), 1 * MB), cap, 64 * MB)
+        value = min(max(int(value), 1 * MB), self._chunk_cap(), 64 * MB)
         return (value // (64 * 1024)) * 64 * 1024 or 64 * 1024
+
+    def _chunk_cap(self):
+        share = self.connections if self.no_keepalive else 2 * self.connections
+        return max(1 * MB, self.max_buffer // share)
+
+    @property
+    def slow_answers(self):
+        return self.answer_time > SLOW_ANSWER
+
+    def _plan_slow_answers(self, live, per_conn):
+        """Long requests, sent early, for a server that takes seconds to answer each one (lock held).
+
+        Seen on premiumize: one 76 GB file whose every request was answered after 6-7 s and
+        then sent at full speed, while other files on the same server answered at once. With
+        2 s of work per request the connections did little but wait. So each request is made
+        to last several times the wait (as far as RAM allows), and connections may ask for
+        pieces that don't fit in RAM yet: by the time those are answered, there is room.
+        """
+        flow = _median(self._flows) or per_conn
+        cap = max(self._chunk_cap(), (1 if self._full() else 2) * self.max_buffer // live)
+        want = int(min(flow * self.answer_time * 4, cap))
+        self.chunk = max(self.chunk, want // (64 * 1024) * 64 * 1024)
+        # A second half fetched by another connection costs another wait: only worth it for big pieces.
+        self.min_split = max(self.min_split, int(flow * (1.0 + 2 * self.answer_time)))
+        # ...but don't leave answered requests waiting so long that the server hangs up.
+        steady = min(self._speed, self._write_speed)
+        self._ahead = min(live * self.chunk, max(self.chunk, int(
+            steady * (min(HOLD, 2 * self.answer_time) if self._full() else HOLD))))
 
     # ------------------------------------------------------------ parallel
 
@@ -913,9 +964,10 @@ class Downloader(object):
     def _stop_threads(self):
         with self.cond:
             self.cond.notify_all()
-        if self.written < (self.size or 0) or self.error is not None:
-            self._stop.set()
-            self._close_all()
+        # Also when everything is written: a connection may still be waiting for the reply to a
+        # request nobody needs any more, which a slow server can take seconds to send.
+        self._stop.set()
+        self._close_all()
 
     def _monitor(self, writer):
         last_sample = 0
@@ -925,6 +977,7 @@ class Downloader(object):
             now = time.time()
             if self._sink_waiting():
                 self._last_progress = now   # a full stream buffer waits for the player: not a stall
+                self._sink_full = now
             if now - last_sample >= 0.5:
                 last_sample = now
                 self._sample(now)
@@ -948,7 +1001,8 @@ class Downloader(object):
             received = self.received
             written = self.written
         self._samples.append((now, received, written))
-        cutoff = now - 4.0
+        # Slow answers make the data come in bursts: average over a whole cycle.
+        cutoff = now - (4.0 + (2 * min(self.answer_time, 10.0) if self.slow_answers else 0.0))
         while len(self._samples) > 2 and self._samples[0][0] < cutoff:
             self._samples.pop(0)
         t0, r0, w0 = self._samples[0]
@@ -966,6 +1020,9 @@ class Downloader(object):
         with self.cond:
             self.chunk = self._clamp_chunk(per_conn * secs if per_conn > 0 else 8 * MB)
             self.min_split = max(2 * MB, min(16 * MB, int(per_conn * (3.0 if self.no_keepalive else 1.0))))
+            self._ahead = 0
+            if self.slow_answers:
+                self._plan_slow_answers(live, per_conn)
 
     def _check_degraded(self, now):
         """Start over on a fresh link when the speed collapses for no visible reason.
@@ -986,10 +1043,12 @@ class Downloader(object):
             with self.cond:
                 buffered = sum(x.recv - x.start for x in self.segments)
             self.log('status: net %.1f MB/s (best %.1f), disk %.1f MB/s, %d MB waiting, %d/%d connections '
-                     'active, %d retrying, %d taken over, %d reconnects' % (
+                     'active, %d retrying, %d taken over, %d reconnects%s' % (
                          self._speed / MB, self._best_speed / MB, self._write_speed / MB, buffered // MB,
                          self.active, self.connections - self.retired, self.retrying, self.takeovers,
-                         self.reconnects))
+                         self.reconnects,
+                         ', the server takes %.1f s to answer a request: asking for %d MB at a time' % (
+                             self.answer_time, self.chunk // MB) if self.slow_answers else ''))
         if (self.max_rate or not self._best_speed or self._speed >= self._best_speed * 0.5
                 or self._sink_waiting()):
             self._slow_since = None
@@ -1039,6 +1098,70 @@ class Downloader(object):
         # Worst-case RAM: every segment except the head (which is flushed as it arrives).
         return sum(s.end - s.start for s in self.segments[1:])
 
+    def _full(self):
+        return time.time() - self._sink_full <= FULL_RECENTLY
+
+    def _allowance(self):
+        """How much to have on the way in RAM beyond the head piece (lock held).
+
+        A full stream buffer takes data only as fast as the player uses it. Hundreds of MB in RAM
+        gain nothing in front of gigabytes on the drive, and a Shield (3 GB for everything) that
+        runs out of memory stutters, freezes and in the end kills Kodi.
+        """
+        if not self._full():
+            return self.max_buffer
+        return min(self.max_buffer, max(self.max_buffer // 4, 2 * self.chunk))
+
+    def _room(self, seg, n=1):
+        """May ``n`` more bytes of this piece be read into RAM now? (lock held)
+
+        The head piece always may: it goes straight to the drive. Without slow answers every
+        piece handed out fits (a split only moves the head's end by part of a piece), so the
+        answer is yes for all of them.
+        """
+        head = self.segments[0] if self.segments else seg
+        if seg is head:
+            return True
+        if not self._ahead:
+            return seg.recv + n <= head.end + self.max_buffer + self._chunk_cap()
+        most = self._allowance()
+        return (seg.recv + n <= head.end + most
+                and sum(s.recv - s.start for s in self.segments) + n <= most + self._chunk_cap())
+
+    def _wait_for_room(self, seg, wid):
+        """Hold an answered request until its bytes fit (lock held). False: this piece was given up."""
+        since = time.time()
+        while not self._room(seg, BLOCK) and not self._stop.is_set() and self.error is None:
+            now = time.time()
+            if seg.worker != wid:
+                return False
+            head = self.segments[0]
+            # Nobody is on the head piece (its connection failed) and everybody waits for it:
+            # the connection that is furthest ahead goes back for it.
+            alone = (head.worker is None and head.remaining > 0 and now - self._rescue > 3.0
+                     and not any(s.worker is not None for s in self.segments[self.segments.index(seg) + 1:]))
+            if alone or now - since > 2 * HOLD:     # ...or the server is about to hang up
+                if alone:
+                    self._rescue = now
+                seg.worker = None
+                self.cond.notify_all()
+                return False
+            seg.last = now                  # waiting here is not a stall
+            self.cond.wait(0.5)
+        return True
+
+    def _patience(self, seg, normal):
+        """How long a connection may keep a piece without delivering before another one tries."""
+        if seg.answered:
+            return normal
+        # Still waiting for the server's reply. Starting over means waiting again from zero, so
+        # allow for this server's usual time, and for longer each time the piece changes hands.
+        return max(normal, 2.5 * self.answer_time) * 2 ** min(seg.tries, 4)
+
+    def _worth_taking(self, seg, rate):
+        """Is a new request (another wait) quicker than letting a slow piece finish?"""
+        return not self.slow_answers or not seg.answered or seg.remaining > rate * 2 * self.answer_time
+
     def _assign(self, wid):
         """Pick the next piece of work for connection ``wid`` (lock held by caller)."""
         while True:
@@ -1048,7 +1171,7 @@ class Downloader(object):
                 return None
             # 1. A segment whose connection died.
             for seg in self.segments:
-                if seg.worker is None and seg.remaining > 0:
+                if seg.worker is None and seg.remaining > 0 and self._room(seg):
                     seg.assigned(wid)
                     return seg
             # 1b. Streaming: the player waits on the head piece; if it crawls
@@ -1061,7 +1184,7 @@ class Downloader(object):
                     return self._split(head, wid)
                 if lag == 'take':
                     old = head.worker
-                    head.assigned(wid)
+                    head.taken(wid)
                     self.takeovers += 1
                     self.log('connection %s took over the slow head %d-%d from connection %s' % (
                         wid, head.recv, head.end, old))
@@ -1069,7 +1192,7 @@ class Downloader(object):
             # 2. Fresh range from the unassigned part of the file.
             if self.frontier < self.size:
                 end = min(self.size, self.frontier + self.chunk)
-                if not self.segments or self._committed() + (end - self.frontier) <= self.max_buffer:
+                if not self.segments or self._committed() + (end - self.frontier) <= self._allowance() + self._ahead:
                     seg = Segment(self.frontier, end)
                     seg.assigned(wid)
                     self.frontier = end
@@ -1093,7 +1216,7 @@ class Downloader(object):
             victim = self._stalled_segment()
             if victim is not None:
                 old = victim.worker
-                victim.assigned(wid)
+                victim.taken(wid)
                 self.takeovers += 1
                 self._set_note('A slow connection was replaced')
                 self.log('connection %s took over %d-%d from connection %s' % (wid, victim.recv, victim.end, old))
@@ -1116,10 +1239,10 @@ class Downloader(object):
             return None
         age = time.time() - head.since
         per_conn = self._speed / max(1, self.active)
-        if age < 2.0 or per_conn <= 0:
+        if age < self._patience(head, 2.0) or per_conn <= 0:
             return None
         rate = (head.recv - head.recv_since) / age
-        if rate * 3 >= per_conn:
+        if rate * 3 >= per_conn or not self._worth_taking(head, rate):
             return None
         return 'split' if head.remaining >= 2 * self.min_split else 'take'
 
@@ -1129,11 +1252,11 @@ class Downloader(object):
         for i, seg in enumerate(self.segments):
             if seg.worker is None or seg.remaining <= 0:
                 continue
-            if now - seg.last > STEAL_AFTER:
+            if now - seg.last > self._patience(seg, STEAL_AFTER):
                 return seg
-            if i == 0 and now - seg.since > 4.0 and per_conn > 0:
+            if i == 0 and now - seg.since > self._patience(seg, 4.0) and per_conn > 0:
                 rate = (seg.recv - seg.recv_since) / (now - seg.since)
-                if rate * SLOW_FACTOR < per_conn:
+                if rate * SLOW_FACTOR < per_conn and self._worth_taking(seg, rate):
                     return seg
         return None
 
@@ -1249,6 +1372,7 @@ class Downloader(object):
         if conn.gen != self._conn_gen:
             conn.close()
             conn.gen = self._conn_gen
+        asked = time.time()
         try:
             resp = conn.get(url, start, end - 1)
         except DownloadError:
@@ -1265,7 +1389,18 @@ class Downloader(object):
         crange = resp.getheader('Content-Range') or ''
         if not crange.startswith('bytes %d-' % start):
             raise DownloadError('Unexpected Content-Range: %s' % crange)
+        began = time.time()
+        held = 0.0
+        got = 0
         clean = False
+        with self.cond:
+            self._answers.append(began - asked)
+            self.answer_time = _median(self._answers)
+            if seg.worker != wid and not seg.answered and seg.recv == start:
+                seg.worker = wid            # taken over while the reply was on its way: first reply wins
+            if seg.worker == wid:
+                seg.answered = True
+                seg.last = seg.since = began
         try:
             while True:
                 with self.cond:
@@ -1274,6 +1409,12 @@ class Downloader(object):
                     if seg.worker != wid:
                         return
                     want = min(BLOCK, seg.end - seg.recv)
+                    if want > 0 and not self._room(seg, want):
+                        t = time.time()
+                        if not self._wait_for_room(seg, wid):
+                            return
+                        held += time.time() - t
+                        continue
                 if want <= 0:
                     clean = True
                     break
@@ -1294,11 +1435,14 @@ class Downloader(object):
                         break
                     seg.chunks.append(data if n == len(data) else data[:n])
                     seg.recv += n
+                    got += n
                     self.received += n
                     self._last_progress = seg.last = time.time()
                     if seg.recv >= seg.end:
                         seg.worker = None
                         clean = True
+                        if got >= MB:
+                            self._flows.append(got / max(0.05, seg.last - began - held))
                     self.cond.notify_all()
                 self._throttle(n)
                 if clean:

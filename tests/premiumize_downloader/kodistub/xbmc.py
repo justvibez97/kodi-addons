@@ -28,6 +28,13 @@ def executebuiltin(cmd, wait=False):
     BUILTINS.append(cmd)
 
 
+IDLE = [0]
+
+
+def getGlobalIdleTime():
+    return IDLE[0]
+
+
 class Monitor(object):
     def abortRequested(self):
         return False

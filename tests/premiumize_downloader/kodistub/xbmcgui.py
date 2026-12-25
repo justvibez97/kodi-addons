@@ -20,6 +20,33 @@ class Window(object):
         _PROPS.pop(k, None)
 
 
+class ControlImage(object):
+    def __init__(self, x, y, width, height, filename, *a, **k):
+        self.filename = filename
+
+
+class WindowDialog(object):
+    shown = []                      # the ones on screen now
+
+    def __init__(self):
+        self.controls = []
+
+    def getWidth(self):
+        return 1280
+
+    def getHeight(self):
+        return 720
+
+    def addControl(self, control):
+        self.controls.append(control)
+
+    def show(self):
+        self.shown.append(self)
+
+    def close(self):
+        self.shown.remove(self)
+
+
 class Dialog(object):
     def notification(self, heading, message, icon=None, time=0, sound=True):
         NOTES.append((heading, message))

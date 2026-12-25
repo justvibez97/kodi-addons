@@ -359,6 +359,81 @@ class Guard(object):
             sess.name, position, ahead, common.human_speed(sess.speed()), ', ' + problem if problem else ''))
 
 
+class Dark(xbmcgui.WindowDialog):
+    """A black screen that the first button press takes away."""
+
+    def __init__(self):
+        xbmcgui.WindowDialog.__init__(self)
+        self.gone = False
+        self.addControl(xbmcgui.ControlImage(0, 0, self.getWidth(), self.getHeight(), os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), 'resources', 'media', 'black.png')))
+
+    def onAction(self, action):
+        self.leave()
+
+    def leave(self):
+        if not self.gone:
+            self.gone = True
+            self.close()
+
+
+class Awake(object):
+    """Keeps the device from falling asleep while something is downloading.
+
+    Android sleeps after a while without button presses, and the download sleeps with it.
+    Kodi's InhibitScreensaver makes Android keep the screen on (as during a video), for as
+    long as Kodi is the app in front. That also stops the screensaver, and a menu standing
+    still for hours is bad for an OLED: without button presses the screen goes black instead.
+    """
+
+    NO_DATA = 600       # a download that has received nothing for this long doesn't count
+    DARK_AFTER = 600    # seconds without a button press
+    REPEAT = 60         # another add-on may have switched it off
+
+    def __init__(self):
+        self.held = False
+        self.told = 0.0
+        self.have = None
+        self.moved = 0.0
+        self.dark = None
+
+    @staticmethod
+    def received(jobs, buffers):
+        """How much the running downloads and filling buffers have; None when there are none."""
+        going = [j.get('have') or 0 for j in jobs if j['status'] == 'downloading'] + [
+            b.get('ahead') or 0 for b in buffers
+            if (b['prefill'] or b.get('kept')) and not b['full'] and not b['error'] and not b.get('parked')]
+        return (len(going), sum(going)) if going else None
+
+    def tick(self, jobs, buffers, watching):
+        now = time.time()
+        have = self.received(jobs, buffers) if common.setting_bool('keep_awake') else None
+        if have is not None and have != self.have:
+            self.moved = now
+        self.have = have
+        want = have is not None and now - self.moved < self.NO_DATA
+        if want != self.held or (want and now - self.told > self.REPEAT):
+            if want != self.held:
+                common.log('keeping the device awake: a download is running' if want else
+                           'the device may sleep again')
+            self.held, self.told = want, now
+            xbmc.executebuiltin('InhibitScreensaver(%s)' % ('true' if want else 'false'))
+        if self.dark is not None and (self.dark.gone or not want or watching):
+            self.dark.leave()
+            self.dark = None
+        elif self.dark is None and want and not watching and xbmc.getGlobalIdleTime() >= self.DARK_AFTER:
+            self.dark = Dark()
+            self.dark.show()
+
+    def stop(self):
+        if self.dark is not None:
+            self.dark.leave()
+            self.dark = None
+        if self.held:
+            self.held = False
+            xbmc.executebuiltin('InhibitScreensaver(false)')
+
+
 def viewing_downloads():
     path = xbmc.getInfoLabel('Container.FolderPath')
     return path.startswith(DOWNLOADS_PATH) and not xbmc.getCondVisibility(
@@ -371,6 +446,7 @@ def main():
     guard = Guard()
     addresses = Addresses()
     watch = netcheck.Watch(addresses.get, common.log)
+    awake = Awake()
     manager = Manager()
     token = _token()
     server = LocalServer(manager, token, common.setting_int('server_port', 52770))
@@ -408,13 +484,18 @@ def main():
             except Exception as exc:          # never let the guard stop the service
                 common.log('playback guard: %s' % exc)
 
+            try:
+                awake.tick(jobs, buffers, player.isPlayingVideo() and not xbmc.getCondVisibility('Player.Paused'))
+            except Exception as exc:
+                common.log('keep awake: %s' % exc)
+
             text = bar_text(jobs, buffers)
             show_bar = (text is not None and common.setting_bool('progress_bg') and
                         (common.setting_bool('progress_bg_playback') or not player.isPlayingVideo()))
             current = playing_buffer(buffers, playing)
             if current is not None and xbmc.getCondVisibility(PAUSED_OR_OSD):
                 text, show_bar = ahead_text(current, watch.text), True  # in place of the seek bar's own (tiny) cache
-            if show_bar:
+            if show_bar and awake.dark is None:
                 bar.show(*text)
             else:
                 bar.hide()
@@ -436,6 +517,7 @@ def main():
                 break
     finally:
         bar.hide()
+        awake.stop()
         common.HOME.clearProperty(common.PROP_PORT)
         common.HOME.clearProperty(common.PROP_TOKEN)
         server.stop()           # first: frees threads blocked on player connections

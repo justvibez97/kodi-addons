@@ -220,6 +220,14 @@ msgctxt "#30331"
 msgid "Play now waits until enough is downloaded for the rest to arrive in time (from the video's length and the speed your line keeps up). Play now, streams with a buffer and pre-buffers pause once if the data falls behind or stops, and play on by themselves."
 msgstr ""
 
+msgctxt "#30332"
+msgid "Keep the device awake while downloading"
+msgstr ""
+
+msgctxt "#30333"
+msgid "No screensaver and no sleep while something is downloading, as long as Kodi is on the screen. After 10 minutes without a button press the screen goes black; any button brings the picture back."
+msgstr ""
+
 msgctxt "#30400"
 msgid "Advanced"
 msgstr ""

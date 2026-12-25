@@ -276,6 +276,11 @@
                     <default>true</default>
                     <control type="toggle"/>
                 </setting>
+                <setting id="keep_awake" type="boolean" label="30332" help="30333">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
                 <setting id="on_complete" type="integer" label="30306">
                     <level>0</level>
                     <default>0</default>
