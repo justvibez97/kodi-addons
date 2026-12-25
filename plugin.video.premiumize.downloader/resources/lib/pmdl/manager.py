@@ -218,7 +218,8 @@ class Manager(object):
             link_fn=lambda refresh: sources.resolve(file_id, src_link),
             connections=sources.connections_for(file_id), service=sources.service_name(file_id),
             max_buffer=max(32, common.setting_int('buffer_mb', 192)) * engine.MB,
-            log=lambda m: common.log('%s: %s' % (name, m)), prefill=prefill, saved=saved, files=files)
+            log=lambda m: common.log('%s: %s' % (name, m)), prefill=prefill, saved=saved, files=files,
+            keep_behind=bufstream.keep_behind_for(capacity, common.player_cache()))
         sess.src_link = src_link
         return sess
 
@@ -241,14 +242,15 @@ class Manager(object):
                     common.log('could not reopen the stream buffer of %s: %s' % (rec.get('name'), exc))
             bufstream.discard(folder, str(rec['sid']))
 
-    def buffer_start(self, file_id, name, size, src_link=None, prefill=False, meta=None):
+    def buffer_start(self, file_id, name, size, src_link=None, prefill=False, meta=None, resume=None):
         """Open a "Stream with buffer" session.
 
         It starts reading when the player asks; with ``prefill`` it starts at
         once from the beginning of the file and fills the buffer before
         playback (a pre-buffer). There is one buffer: a session for the same
         file is reused (playing a pre-buffered file starts with a full lead),
-        one for another file replaces it.
+        one for another file replaces it. ``resume``: the player will go on where it
+        stopped (True) or start over (False); None if that isn't known.
         """
         with self.lock:
             for sess in self.buffers.values():
@@ -258,8 +260,11 @@ class Manager(object):
                     if prefill and not sess.started():
                         sess.prefill = True
                         sess.anchor(0)
+                    kept = sess.kept
+                    if not prefill:
+                        sess.expect(resume)
                     return {'sid': sess.id, 'capacity': sess.capacity, 'folder': sess.folder, 'reused': True,
-                            'kept': sess.kept, 'play_time': sess.play_time}
+                            'kept': kept, 'play_time': sess.play_time}
             old = [self.buffers.pop(sid) for sid in list(self.buffers)]
         for sess in old:
             sess.close(wait=5)                  # one buffer: the new file replaces the old one (its space too)

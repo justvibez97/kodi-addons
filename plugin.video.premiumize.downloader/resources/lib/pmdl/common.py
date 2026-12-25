@@ -145,6 +145,17 @@ def human_gb(n):
     return '%.1f GB' % (n / 1073741824.0) if n >= 1073741824 else human_size(n)
 
 
+def player_cache():
+    """Kodi's own cache for playing files, in bytes (Settings > Services > Caching, Kodi 21), or None."""
+    try:
+        reply = json.loads(xbmc.executeJSONRPC(json.dumps(
+            {'jsonrpc': '2.0', 'id': 1, 'method': 'Settings.GetSettingValue',
+             'params': {'setting': 'filecache.memorysize'}})))
+        return int(reply['result']['value']) * 1024 * 1024 or None
+    except Exception:
+        return None
+
+
 def human_speed(bps):
     if not bps:
         return '-'

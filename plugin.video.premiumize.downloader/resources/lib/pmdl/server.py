@@ -30,10 +30,20 @@ GUARD_GAP = 256 * 1024 * 1024
 # REANCHOR_AFTER bytes outside it means the player really moved there.
 NEAR = 32 * 1024 * 1024
 REANCHOR_AFTER = 16 * 1024 * 1024
+# Buffered data beginning this close ahead of a read is reached over the one cloud connection. A
+# larger gap is faster read ahead over all connections, from where the player is.
+GAP = 24 * 1024 * 1024
 BUFFER_WAIT = 30.0
 # Reads this close to the end of the file are usually a player looking at an
 # index (MKV cues, an MP4 header at the end): they don't move the read-ahead.
 TAIL = 64 * 1024 * 1024
+# Kodi gives up on a stream that sends nothing for 20 s, tries twice more, then ends playback
+# (Kodi 21.2, 2026-12-25: back in the menu about a minute after the buffer ran dry). So the last
+# RESERVE bytes of the buffer are held back while more is on its way, and if nothing comes (the
+# internet is gone) they go out DRIBBLE bytes at a time: playback waits, for up to an hour.
+RESERVE = 1024 * 1024
+DRIBBLE = 512
+DRIBBLE_EVERY = 2.0
 
 
 class _Server(ThreadingHTTPServer):
@@ -151,7 +161,7 @@ class Handler(BaseHTTPRequestHandler):
         if cmd == 'buffer_start':
             meta = dict((k, args[k]) for k in ('fid', 'path') if args.get(k))
             return mgr.buffer_start(job_id, args['name'], int(args['size']), args.get('src_link'),
-                                    prefill=bool(args.get('prefill')), meta=meta)
+                                    prefill=bool(args.get('prefill')), meta=meta, resume=args.get('resume'))
         if cmd == 'buffer_cancel':
             return mgr.buffer_cancel(args.get('sid'))
         simple = {'pause': mgr.pause, 'resume': mgr.resume, 'cancel': mgr.cancel,
@@ -339,68 +349,118 @@ class Handler(BaseHTTPRequestHandler):
         moved_here = False      # this request moved the read-ahead: it is the player's position
         waiting_since = None
         old_run = 0             # bytes read in a row from an older stretch of the buffer
-        sess.reader_enter()
+        sent_at = time.time()
+        opening = pos < REANCHOR_AFTER      # a player opening the file reads its start first
+        ticket = sess.reader_enter()
+        served = 0              # bytes this request got from the buffer
+
+        def move(to):
+            """Read ahead from ``to`` now, if this request may decide that (see Session.may_move)."""
+            if not sess.may_move(ticket):
+                return False
+            sess.moves(ticket)
+            sess.anchor(to)
+            return True
+
         try:
             while pos <= end:
                 if not sess.started():
-                    sess.anchor(pos)
+                    move(pos)
                     moved_here = True
                 if remote is None:
-                    data = sess.read(pos, min(BLOCK, end - pos + 1))
+                    want = min(BLOCK, end - pos + 1)
+                    edge = self._edge(sess, pos, end)
+                    if edge is not None:
+                        # The end of what is buffered, and more is coming: keep the reserve.
+                        if edge > RESERVE:
+                            want = min(want, edge - RESERVE)
+                        else:
+                            if not sess.running() and sess.may_anchor(bufstream.RETRY_GAP):
+                                self._read_on(sess, pos + edge, ticket)
+                            if time.time() - sent_at < DRIBBLE_EVERY or edge <= DRIBBLE:
+                                if self.stopping.is_set() or sess.closed:
+                                    raise _ClientGone()
+                                time.sleep(0.05)
+                                continue
+                            want = DRIBBLE
+                    data = sess.read(pos, want)
                     if data:
                         where = sess.stretch_at(pos)
                         self._write(data)
+                        sent_at = time.time()
                         pos += len(data)
-                        sess.advance(pos)
+                        served += len(data)
+                        if served >= SWITCH_BACK and ticket > sess.mover:
+                            sess.moves(ticket)  # more than a look: the player is here now
+                        if sess.may_move(ticket):
+                            sess.advance(pos)
                         sess.kept = False       # playing what was kept: it goes on from here
                         waiting_since = None
                         # Data read earlier (a pre-buffer, a kept buffer, or before a seek) counts
                         # once the player stays in it.
                         old_run = old_run + len(data) if where is not None and not where[2] else 0
-                        self._feed(sess, pos, old_run)
+                        self._feed(sess, pos, old_run, ticket)
                         continue
                     low, high = sess.window()
                     in_reach = low <= pos <= high + NEAR
                     if in_reach and sess.running() and sess.error is None:
                         # Just ahead of the buffer: it gets here in a moment.
-                        sess.advance(pos)
+                        if sess.may_move(ticket):
+                            sess.advance(pos)
                         now = time.time()
                         waiting_since = waiting_since or now
                         if now - waiting_since < BUFFER_WAIT:
                             time.sleep(0.05)
                             continue
                     if (pos < sess.size - TAIL and not sess.kept
-                            and (not in_reach or not sess.running() or sess.error is not None)):
+                            and (not in_reach or not sess.running() or sess.error is not None)
+                            and sess.next_data(pos, GAP, SWITCH_BACK) is None):
                         # A real seek (or a stuck read-ahead): read ahead from here now. The
                         # first bytes come straight from the cloud until the buffer catches up.
                         # Not while a kept buffer waits for the player: resuming reads the
-                        # file's header first, which must not wipe what was kept.
-                        sess.anchor(pos)
-                        moved_here = True
+                        # file's header first, which must not wipe what was kept. Nor when buffered
+                        # data begins just ahead: read the gap from the cloud, then use that.
+                        moved_here = move(pos)
                     remote = _Remote(sess, pos, end)
                     remote_from = pos
                     waiting_since = None
                 data = remote.read(min(BLOCK, end - pos + 1))
                 self._write(data)
                 pos += len(data)
-                if moved_here:
+                if moved_here and sess.may_move(ticket):
                     sess.advance(pos)
                 low, high = sess.window()
-                if low <= pos and high >= pos + SWITCH_BACK:
-                    remote.close()          # the buffer caught up: back to it
+                if sess.buffered_to(pos) >= pos + SWITCH_BACK:
+                    remote.close()          # the buffer has it (again): back to it
                     remote = None
-                elif pos - remote_from >= REANCHOR_AFTER and not (low <= pos <= high + NEAR):
+                elif (pos - remote_from >= REANCHOR_AFTER and not (low <= pos <= high + NEAR)
+                      and not (opening and sess.resuming()) and sess.next_data(pos, GAP, SWITCH_BACK) is None):
                     sess.kept = False
-                    sess.anchor(pos)        # the player stays out here: read ahead from here
-                    moved_here = True
+                    if move(pos):           # the player stays out here: read ahead from here
+                        moved_here = True
                     remote_from = pos
         finally:
             if remote is not None:
                 remote.close()
-            sess.reader_exit()
+            sess.reader_exit(ticket)
 
     @staticmethod
-    def _feed(sess, pos, old_run):
+    def _edge(sess, pos, end):
+        """Bytes left at the end of what is buffered while the read-ahead carries it on, else None.
+
+        None too when this request needs no more than what is there, or when the read-ahead can't
+        go on for good (a full or missing drive): then the old rules apply.
+        """
+        have = sess.buffered_to(pos)
+        if have <= pos or have > end or have >= sess.size or have - pos > BLOCK + RESERVE:
+            return None
+        low, high = sess.window()
+        if not low <= have <= high or getattr(sess.error, 'permanent', False):
+            return None
+        return have - pos
+
+    @classmethod
+    def _feed(cls, sess, pos, old_run, ticket):
         """Keep the read-ahead going on from the data the player is reading."""
         end = sess.buffered_to(pos)
         if end >= sess.size:
@@ -411,8 +471,15 @@ class Handler(BaseHTTPRequestHandler):
                 return          # the read-ahead carries this data on, or this may be a quick look back
         elif not sess.may_anchor(bufstream.RETRY_GAP):
             return              # parked or stopped: start it again, but not on every block
+        cls._read_on(sess, end, ticket)
+
+    @staticmethod
+    def _read_on(sess, end, ticket):
+        if not sess.may_move(ticket):
+            return
+        sess.moves(ticket)
         try:
-            sess.anchor(end)
+            sess.read_on(end)
         except engine.Stopped:
             raise
         except Exception as exc:    # the buffer still has data to play: keep serving it

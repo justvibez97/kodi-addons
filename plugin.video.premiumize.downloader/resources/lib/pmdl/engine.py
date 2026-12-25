@@ -34,6 +34,9 @@ BLOCK = 256 * 1024            # network read size
 USER_AGENT = 'Kodi-DebridDownloader/1.1'
 RESUME_SAFETY = 1 * MB        # re-fetch the tail of a partial file on resume
 DRAIN_LIMIT = 512 * 1024      # read and discard up to this much to keep a connection alive
+REUSE_IDLE = 15.0             # a connection unused for longer than this is opened anew
+STREAM_TIMEOUT = 15           # streaming: give up on a silent connection this soon...
+STREAM_BACKOFF = 5.0          # ...and never wait longer than this before trying again
 
 _SSL_CTX = None
 
@@ -108,6 +111,7 @@ class Connection(object):
         self.key = None
         self.resp = None
         self.gen = 0            # bumped by the engine to make every connection start fresh
+        self.used = 0.0         # when it last carried anything
         # The socket itself: http.client lets go of it when a reply says "Connection: close"
         # (Real-Debrid's always do), and closing then waits for any read in progress, which a
         # stalled server can hold for a long time. Shutting the socket down ends such a read now.
@@ -148,7 +152,10 @@ class Connection(object):
             headers['Range'] = 'bytes=%d-%s' % (start, '' if end is None else end)
         for attempt in (1, 2):
             conn = self.conn
-            if conn is None or self.key != (scheme, netloc):
+            # A connection left idle (the buffer was full, the player paused) may be gone without
+            # a word: the router forgot it, or the Wi-Fi reconnected. A request on it then hangs
+            # until the timeout, on every connection at once. A new one costs a fraction of a second.
+            if conn is None or self.key != (scheme, netloc) or time.time() - self.used > REUSE_IDLE:
                 self.close()
                 conn = self.conn = self._connect(scheme, netloc)
                 self.key = (scheme, netloc)
@@ -160,6 +167,7 @@ class Connection(object):
                 conn.request('GET', path, headers=headers)
                 self.raw = conn.sock
                 self.resp = conn.getresponse()
+                self.used = time.time()
                 return self.resp
             except (http.client.HTTPException, OSError, AttributeError) as exc:
                 self.close()
@@ -175,6 +183,7 @@ class Connection(object):
         self.resp = None
         if resp is None:
             return
+        self.used = time.time()
         try:
             left = resp.length
             if left is None or left > DRAIN_LIMIT or resp.will_close:
@@ -473,6 +482,16 @@ class RingBuffer(object):
                 return None
             first = s[0] + max(0, self.total - self.capacity - s[1])
             return first, s[0] + s[2], s is self.current
+
+    def next_start(self, pos, within, least):
+        """Where intact data (at least ``least`` bytes of it) begins, up to ``within`` bytes past ``pos``; or None."""
+        with self.cond:
+            best = None
+            for s in self.stretches:
+                first = s[0] + max(0, self.total - self.capacity - s[1])
+                if pos < first <= pos + within and s[0] + s[2] - first >= least and (best is None or first < best):
+                    best = first
+            return best
 
     def filled(self):
         """Bytes of the newest stretch still in the buffer."""
@@ -1119,7 +1138,7 @@ class Downloader(object):
         return None
 
     def _worker(self, wid):
-        conn = Connection()
+        conn = Connection(STREAM_TIMEOUT if self.stream else 30)
         self._track(conn)
         failures = 0
         try:
@@ -1147,6 +1166,8 @@ class Downloader(object):
                         self.active -= 1
                         self.cond.notify_all()
                 if wait:
+                    if self.stream:
+                        wait = min(wait, STREAM_BACKOFF)    # someone is watching: be back soon after an outage
                     with self.cond:
                         self.retrying += 1
                     try:

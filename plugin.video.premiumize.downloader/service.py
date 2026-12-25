@@ -12,7 +12,7 @@ import xbmcgui
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resources', 'lib'))
 
-from pmdl import common, playsafe  # noqa: E402
+from pmdl import common, netcheck, playsafe, sources  # noqa: E402
 from pmdl.manager import Manager  # noqa: E402
 from pmdl.server import LocalServer  # noqa: E402
 
@@ -64,7 +64,7 @@ def prebuffer_text(buffers):
     return pct, heading, detail
 
 
-def ahead_text(b):
+def ahead_text(b, problem=None):
     """The corner bar while a buffered video is paused (or its controls are up): how much is buffered ahead."""
     ahead = b.get('ahead') or 0
     heading = 'Buffered ahead'
@@ -72,7 +72,9 @@ def ahead_text(b):
         minutes = ahead * b['total_time'] / float(b['size']) / 60.0
         heading += '  ·  about %s' % (('%d min' % max(1, round(minutes))) if minutes < 90 else
                                       '%d h %02d min' % (minutes // 60, minutes % 60))
-    if b.get('error'):
+    if problem:
+        state = problem
+    elif b.get('error'):
         state = 'read-ahead stopped: %s' % b['error']
     elif b['full']:
         state = 'buffer full'
@@ -145,13 +147,61 @@ def announce(kind, job, player, jobs=()):
     common.notify(job['name'], 'Download complete', 5000)
 
 
+class Addresses(object):
+    """The router's address and this device's, remembered from when the network was fine.
+
+    Kodi looks them up in the background (the first answer is "Busy"), and
+    after the Wi-Fi is lost it no longer knows the router.
+    """
+
+    EVERY = 60.0
+
+    def __init__(self):
+        self.router = self.device = ''
+        self.next = 0.0
+
+    @staticmethod
+    def label(name):
+        value = xbmc.getInfoLabel(name) or ''
+        return value if re.match(r'\d+\.\d+\.\d+\.\d+$', value) and value != '0.0.0.0' else ''
+
+    def tick(self):
+        now = time.time()
+        if now < self.next:
+            return
+        router, device = self.label('Network.GatewayAddress'), self.label('Network.IPAddress')
+        self.router, self.device = router or self.router, device or self.device
+        self.next = now + (self.EVERY if router and device else 5.0)
+
+    def get(self):
+        """(router, this device's address now); may take 2 s, for the network check's own thread."""
+        for _ in range(8):
+            if xbmc.getInfoLabel('Network.IPAddress') != 'Busy':
+                break
+            time.sleep(0.25)
+        return self.router, self.label('Network.IPAddress') or 'none now, was %s' % (self.device or 'unknown')
+
+
+def starved(jobs, buffers):
+    """The service (host name) a running transfer gets no data from, or None."""
+    for b in buffers:
+        if not b['full'] and not b['parked'] and b['speed'] < 32 * 1024:
+            return sources.host_for(b['id'])
+    for j in jobs:
+        if j['status'] == 'downloading' and (j.get('speed') or 0) < 32 * 1024:
+            return sources.host_for(j['id'])
+    return None
+
+
 class Guard(object):
-    """While a file plays as it downloads: pause before playback catches up, resume when it can play on.
+    """While a file plays as it arrives: pause before playback catches up, resume when it can play on.
 
     Catching up means Kodi stalls and restarts every few seconds (the "stutter").
-    One pause with a reason, until enough is downloaded again, is better. Only
-    for "Play now" (stream URLs of the add-on); the user resuming by hand wins.
+    One pause with a reason, until enough has arrived again, is better. For
+    "Play now" and for streams with a buffer; the user resuming by hand wins.
     """
+
+    SETTLE = 20.0           # a buffer gets this long to get ahead after a start or a seek
 
     def __init__(self):
         self.job_id = None
@@ -159,6 +209,10 @@ class Guard(object):
         self.hold_off = 0.0
         self.samples = []
         self.told = 0.0
+        self.last = None            # (time, play position, end of the buffered data, start of the read-ahead)
+        self.moved = time.time()
+        self.armed = False
+        self.low_since = None
 
     def speed(self, now, written):
         self.samples.append((now, written))
@@ -167,7 +221,10 @@ class Guard(object):
         t0, w0 = self.samples[0]
         return (written - w0) / (now - t0) if now - t0 >= 10 else None
 
-    def check(self, manager, player, playing):
+    def check(self, manager, player, playing, problem=None):
+        m = re.search(r'/buffered/([^/]+)/', playing or '')
+        if m:
+            return self.check_buffer(manager, player, m.group(1), problem)
         m = re.search(r'/stream/([^/]+)/', playing or '')
         job_id = urllib.parse.unquote(m.group(1)) if m else None
         if job_id != self.job_id:
@@ -212,8 +269,8 @@ class Guard(object):
                 common.notify('Enough is downloaded again.', 'Playing on', 3000)
             elif now - self.told > 60:
                 self.told = now
-                common.notify('Resumes in about %s.' % common.human_eta(wait) if wait else 'Measuring the speed...',
-                              'Waiting for the download', 6000)
+                common.notify(problem or ('Resumes in about %s.' % common.human_eta(wait) if wait else
+                                          'Measuring the speed...'), 'Waiting for the download', 6000)
             return
         if paused or now < self.hold_off or ahead >= playsafe.LOW:
             return
@@ -226,6 +283,81 @@ class Guard(object):
         common.log('%s: paused playback at %ds, %.0f s left downloaded ahead, download at %s' % (
             job['name'], position, ahead, common.human_speed(speed)))
 
+    def sought(self, now, position, have, started):
+        """Whether the viewer jumped (or playback just started) since the last call."""
+        last, self.last = self.last, (now, position, have, started)
+        if last is None:
+            return True
+        t0, position0, have0, started0 = last
+        if position < position0 - 3 or position > position0 + (now - t0) + 5:
+            return True
+        # The read-ahead started over somewhere else than where it had got to.
+        return started != started0 and abs((started or 0) - have0) > 64 * playsafe.MB
+
+    def check_buffer(self, manager, player, sid, problem):
+        """The same for "Stream with buffer" and pre-buffers."""
+        key = 'buffer ' + sid
+        if key != self.job_id:
+            self.__init__()
+            self.job_id = key
+        sess = manager.buffer_session(sid)
+        if sess is None or not common.setting_bool('play_when_safe'):
+            return
+        size, duration = sess.size, sess.total_time
+        if not duration or not sess.started():
+            return
+        now = time.time()
+        read, ahead_bytes, target, full = sess.progress()
+        have = read + ahead_bytes
+        try:
+            position = player.getTime()
+        except RuntimeError:
+            return
+        if self.sought(now, position, have, sess.anchored_at):
+            self.moved, self.armed = now, False         # a start or a seek: let it get ahead first
+        ahead = playsafe.ahead_seconds(size, duration, have, read) or 0
+        # 20 s left is low, but a small buffer doesn't hold much more than that when it is full.
+        low = min(playsafe.LOW, 0.25 * target * duration / float(size))
+        # Enough for good, or as much as the buffer can hold.
+        ready = have >= size or full or ahead_bytes >= 0.9 * target
+        paused = xbmc.getCondVisibility('Player.Paused')
+        speeds = [v for v in (sess.speed(), manager.line_speed()) if v]
+        speed = min(speeds) if speeds and sess.speed() > 32 * 1024 else None
+        wait = playsafe.safe_wait(size, have, duration, speed, position)
+        if wait is not None:
+            wait = min(wait, max(0.0, 0.9 * target - ahead_bytes) / speed)
+        if self.paused_by_us:
+            if not paused:
+                self.paused_by_us = False               # resumed by hand
+                self.hold_off = now + 120
+                return
+            if ready or (wait is not None and wait <= 0 and ahead >= playsafe.LEAD):
+                player.pause()                          # toggles: playback goes on
+                self.paused_by_us = False
+                common.notify('Enough is buffered again.', 'Playing on', 3000)
+            elif now - self.told > 60:
+                self.told = now
+                common.notify(problem or ('Resumes in about %s.' % common.human_eta(wait) if wait else
+                                          'Resumes when data arrives again.'), 'Waiting for the buffer', 6000)
+            return
+        if ahead >= low * 1.5 or now - self.moved > self.SETTLE:
+            self.armed = True
+        if paused or ready or not self.armed or now < self.hold_off or ahead >= low:
+            self.low_since = None
+            return
+        self.low_since = self.low_since or now
+        if now - self.low_since < 1.5:
+            return                  # a seek moves the reading first and Kodi's clock a moment later
+        self.low_since = None
+        player.pause()
+        self.paused_by_us = True
+        self.told = now
+        common.notify(problem or ('The buffer is running out. Resumes in about %s.' % common.human_eta(wait) if wait
+                                  else 'The buffer is running out. Resumes when it has filled up.'),
+                      'Paused to buffer', 8000)
+        common.log('%s: paused playback at %ds, %.0f s left in the buffer, read-ahead at %s%s' % (
+            sess.name, position, ahead, common.human_speed(sess.speed()), ', ' + problem if problem else ''))
+
 
 def viewing_downloads():
     path = xbmc.getInfoLabel('Container.FolderPath')
@@ -237,6 +369,8 @@ def main():
     monitor = xbmc.Monitor()
     player = xbmc.Player()
     guard = Guard()
+    addresses = Addresses()
+    watch = netcheck.Watch(addresses.get, common.log)
     manager = Manager()
     token = _token()
     server = LocalServer(manager, token, common.setting_int('server_port', 52770))
@@ -264,19 +398,22 @@ def main():
                                   'Pre-buffer ready: %s' % name, 6000)
                 else:
                     common.notify(detail, 'Pre-buffer failed: %s' % name, 8000)
-            try:
-                guard.check(manager, player, playing)
-            except Exception as exc:          # never let the guard stop the service
-                common.log('playback guard: %s' % exc)
             jobs = manager.snapshot()
             buffers = manager.buffer_snapshot()
+            addresses.tick()
+            silent = starved(jobs, buffers)
+            watch.tick(silent is not None, silent)
+            try:
+                guard.check(manager, player, playing, watch.text)
+            except Exception as exc:          # never let the guard stop the service
+                common.log('playback guard: %s' % exc)
 
             text = bar_text(jobs, buffers)
             show_bar = (text is not None and common.setting_bool('progress_bg') and
                         (common.setting_bool('progress_bg_playback') or not player.isPlayingVideo()))
             current = playing_buffer(buffers, playing)
             if current is not None and xbmc.getCondVisibility(PAUSED_OR_OSD):
-                text, show_bar = ahead_text(current), True     # in place of the seek bar's own (tiny) cache
+                text, show_bar = ahead_text(current, watch.text), True  # in place of the seek bar's own (tiny) cache
             if show_bar:
                 bar.show(*text)
             else:

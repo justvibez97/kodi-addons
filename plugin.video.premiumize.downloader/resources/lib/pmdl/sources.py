@@ -54,6 +54,11 @@ def service_name(any_id):
     return 'Real-Debrid' if is_rd(any_id) else 'premiumize'
 
 
+def host_for(any_id):
+    """The service's host name (to test name lookups with)."""
+    return 'api.real-debrid.com' if is_rd(any_id) else 'www.premiumize.me'
+
+
 def resolve(any_id, src_link=None):
     """(direct download URL, most connections the service allows or 0) for a cloud file."""
     if is_rd(any_id):

@@ -310,6 +310,10 @@ check(all(bufstream.layout_for(mb * MB, 100 * 1024 * MB, storage.FAT32_LIMIT) ==
 check(bufstream.capacity_for(3584 * MB, 100 * 1024 * MB, storage.FAT32_LIMIT) < storage.FAT32_LIMIT,
       'capacity: under the FAT32 file limit')
 check(bufstream.capacity_for(3584 * MB, 300 * MB) == 0, 'capacity: refuses when the drive is nearly full')
+keep = [bufstream.keep_behind_for(cap * MB, cache and cache * MB) for cap, cache in
+        ((3584, 512), (3584, 20), (512, 512), (256, None))]
+check(keep == [512 * MB, 448 * MB, 128 * MB, None], 'keeps enough behind for the player\'s own cache: %s MB' %
+      [k and k // MB for k in keep])
 lay = [bufstream.layout_for(mb * MB, 100 * 1024 * MB, storage.FAT32_LIMIT) for mb in (7168, 10752, 14336)]
 check(lay == [(7168 * MB, 2), (10752 * MB, 3), (14336 * MB, 4)], 'capacity: 7, 10.5, 14 GB as 2, 3, 4 files of 3.5 GB')
 cap, n = bufstream.layout_for(14336 * MB, 8192 * MB, storage.FAT32_LIMIT)

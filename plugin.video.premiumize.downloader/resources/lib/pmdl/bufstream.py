@@ -39,6 +39,8 @@ IDLE_STOP = 20.0        # seconds with no reader (and not playing) before playba
 WATCHED = 0.9           # stopped past this part of the file: watched, so the buffer goes
 RETRY_AFTER = 60.0      # a read-ahead that stopped before the buffer was full starts again after this
 RETRY_GAP = 3.0         # ...or this soon when the player needs it
+LEFTOVER = 5.0          # a request that is older than the last one, and still read this long after that one ended, counts
+RESUME_WAIT = 60.0      # how long a player may take to get from opening the file to where it stopped
 
 
 def layout_for(wanted, free, fat32_limit=None):
@@ -68,6 +70,19 @@ def layout_for(wanted, free, fat32_limit=None):
 def capacity_for(wanted, free, fat32_limit=None):
     """Buffer size to use (see :func:`layout_for`)."""
     return layout_for(wanted, free, fat32_limit)[0]
+
+
+def keep_behind_for(capacity, player_cache):
+    """How much to keep behind where the player reads, given the player's own cache (bytes), or None.
+
+    The picture is that far behind the reading: up to three quarters of Kodi's cache is ahead of
+    the picture, and about 8 s of video wait in its decoder queues (80 MB at 10 MB/s). Playback
+    that stops there asks for that data when it is resumed. (Shield, 2026-12-25: 262 MB behind
+    with a 512 MB cache; resuming landed 6 MB before the 256 MB kept, and stuttered.)
+    """
+    if not player_cache:
+        return None
+    return max(capacity // 8, min(capacity // 4, int(player_cache * 0.75) + 128 * MB))
 
 
 def _remove(path):
@@ -147,13 +162,15 @@ class Session(object):
     """One file being played through a buffer. Thread-safe."""
 
     def __init__(self, file_id, name, size, folder, capacity, link_fn, connections=8,
-                 service='premiumize', max_buffer=192 * MB, log=None, prefill=False, saved=None, files=1):
+                 service='premiumize', max_buffer=192 * MB, log=None, prefill=False, saved=None, files=1,
+                 keep_behind=None):
         self.id = str(saved['sid']) if saved else uuid.uuid4().hex[:12]
         self.file_id = file_id
         self.name = name
         self.size = int(size)
         self.folder = folder
         self.capacity = int(capacity)
+        self.keep_behind = keep_behind
         self.files = int(saved.get('files') or 1) if saved else int(files)     # buffer files (1 up to 3.5 GB)
         self.connections = connections
         self.service = service
@@ -172,6 +189,11 @@ class Session(object):
         self.anchored_at = None
         self.anchor_time = 0.0
         self.readers = 0
+        self.requests = 0               # the player's requests so far
+        self.mover = 0                  # the one that decides where to read ahead, and when it ended (if it did)
+        self.mover_left = None
+        self.resuming_until = 0.0       # until then the player is on its way to what was kept (see expect)
+        self._linking = False
         self.last_active = time.time()
         self.closed = False
         self.error = None
@@ -200,7 +222,7 @@ class Session(object):
             # (the player may start it at once).
             self.anchor_time = time.time() - RETRY_GAP
             self.ring = engine.RingBuffer(self.path, self.capacity, state=saved['ring'], journal=self._journal,
-                                          files=self.files)
+                                          files=self.files, keep_behind=self.keep_behind)
 
     # ------------------------------------------------------------ what is in it
 
@@ -243,6 +265,10 @@ class Session(object):
         """End of the data in the buffer from ``pos`` on (``pos`` itself if it isn't there)."""
         ring = self.ring
         return pos + ring.coverage(pos)[1] if ring is not None else pos
+
+    def next_data(self, pos, within, least):
+        ring = self.ring
+        return ring.next_start(pos, within, least) if ring is not None else None
 
     def snapshot(self):
         pos, ahead, target, full = self.progress()
@@ -308,7 +334,8 @@ class Session(object):
             if 2 <= self.allowed < connections:
                 connections = self.allowed
             if self.ring is None:
-                self.ring = engine.RingBuffer(self.path, self.capacity, journal=self._journal, files=self.files)
+                self.ring = engine.RingBuffer(self.path, self.capacity, journal=self._journal, files=self.files,
+                                              keep_behind=self.keep_behind)
             if old_dl is not None:
                 old_dl.stop()           # its writes are dropped from here on
             was = self.ring.window()
@@ -342,6 +369,36 @@ class Session(object):
             self.park(True)
             return
         self.anchor(end)
+
+    def read_on(self, end):
+        """Anchor at ``end`` while the player reads what is there: never make it wait for the cloud service.
+
+        After a Kodi restart the link has to be asked for first, which takes a
+        while when the internet is down. Meanwhile the buffer has data to play.
+        """
+        if self._link is not None:
+            return self.anchor(end)
+        with self.lock:
+            if self._linking or self.closed:
+                return
+            self._linking = True
+            self.anchor_time = time.time()
+
+        def ask():
+            try:
+                self.link()
+                self.anchor(self.buffered_to(self.position()))
+            except engine.Stopped:
+                pass
+            except Exception as exc:
+                self.error = exc if isinstance(exc, engine.DownloadError) else engine.DownloadError(str(exc))
+                self.log('read-ahead could not start: %s' % exc)
+            finally:
+                self._linking = False
+
+        t = threading.Thread(target=ask, name='pmdl-buffer-link')
+        t.daemon = True
+        t.start()
 
     def _run(self, dl):
         try:
@@ -384,16 +441,52 @@ class Session(object):
 
     # ------------------------------------------------------------ playback
 
+    def expect(self, resume):
+        """How the player is about to use a kept buffer: go on where it stopped (True), or start over (False).
+
+        To go on, a player first reads the start of the file, and fills its own cache with it,
+        before it jumps. That must not move the read-ahead there and wipe what was kept.
+        """
+        if resume and self.kept:
+            self.resuming_until = time.time() + RESUME_WAIT
+        else:
+            self.resuming_until = 0.0
+            if resume is False:
+                self.kept = False
+
+    def resuming(self):
+        return self.kept and time.time() < self.resuming_until
+
     def reader_enter(self):
+        """A request of the player starts; returns its number."""
         with self.lock:
             self.readers += 1
+            self.requests += 1
             self.prefill = False        # it is being played now
             self.last_active = time.time()
+            return self.requests
 
-    def reader_exit(self):
+    def reader_exit(self, request=None):
         with self.lock:
             self.readers = max(0, self.readers - 1)
             self.last_active = time.time()
+            if request is not None and request == self.mover:
+                self.mover_left = time.time()
+
+    def may_move(self, request):
+        """Whether this request of the player may decide where to read ahead.
+
+        Not when a newer one already did: this one is then left over from before a seek, and would
+        pull the read-ahead back. Unless that newer one ended a while ago: it was only a look.
+        """
+        with self.lock:
+            return (request >= self.mover
+                    or (self.mover_left is not None and time.time() - self.mover_left > LEFTOVER))
+
+    def moves(self, request):
+        """``request`` decides where to read ahead from now on (see may_move)."""
+        with self.lock:
+            self.mover, self.mover_left = request, None
 
     def idle_for(self):
         with self.lock:

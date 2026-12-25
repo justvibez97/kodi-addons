@@ -71,7 +71,8 @@ def entry(item_id):
     e = {'id': item_id, 'name': name, 'type': kind, 'created_at': 1730000000}
     if kind == 'file':
         e.update(size=size_of(item_id), mime_type='video/x-msvideo' if src == 'video' else 'text/plain',
-                 link='http://127.0.0.1:%d/dl/%s/%s?t=abc' % (PORT, item_id, urllib.parse.quote(name)))
+                 link='http://127.0.0.1:%d/dl/%s/%s?t=abc' % (STATE.get('linkport') or PORT, item_id,
+                                                              urllib.parse.quote(name)))
     return e
 
 
@@ -104,6 +105,8 @@ class Handler(BaseHTTPRequestHandler):
                 STATE['rate'] = float(q['rate'])
             if 'duration' in q:
                 STATE['duration'] = float(q['duration'])
+            if 'linkport' in q:         # download links go through a fault proxy on this port
+                STATE['linkport'] = int(q['linkport'])
             return self._json(STATE)
         if path.startswith('/api/'):
             if self.headers.get('Authorization') != 'Bearer ' + KEY:

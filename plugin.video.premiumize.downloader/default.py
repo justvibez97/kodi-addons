@@ -945,7 +945,8 @@ def play_buffered():
     try:
         it = item_for_args()
         res = client.cmd('buffer_start', id=it['id'], name=it['name'], size=it['size'],
-                         src_link=it.get('src_link'), fid=ARGS.get('fid'), path=ARGS.get('path'))
+                         src_link=it.get('src_link'), fid=ARGS.get('fid'), path=ARGS.get('path'),
+                         resume=True if ARGS.get('start') else False if ARGS.get('fresh') else None)
     except (ApiError, client.ServiceDown) as exc:
         DIALOG.ok(common.NAME, str(exc))
         return cancel_resolve()
@@ -1025,7 +1026,8 @@ def action_choose():
         # noresume: the question above is the only one (Kodi would otherwise ask again when it
         # has its own resume point for this address).
         return xbmc.executebuiltin('PlayMedia(%s,noresume)' % url(action='play', mode='buffer', start=start or None,
-                                                                  total=total or None, **params))
+                                                                  total=total or None,
+                                                                  fresh=None if start else 1, **params))
     if pick == 'stream':
         return xbmc.executebuiltin('PlayMedia(%s)' % url(action='play', mode=pick, **params))
     try:
