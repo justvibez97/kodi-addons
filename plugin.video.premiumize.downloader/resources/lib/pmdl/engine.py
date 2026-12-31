@@ -43,6 +43,7 @@ STREAM_TIMEOUT = 15           # streaming: give up on a silent connection this s
 STREAM_BACKOFF = 5.0          # ...and never wait longer than this before trying again
 SLOW_ANSWER = 1.0             # a server that needs longer than this to answer a request is a slow one
 FULL_RECENTLY = 5.0           # a stream buffer that was full this recently counts as full
+SPILL_BLOCKS = 16             # blocks moved to the temporary file at a time (4 MB): the head piece comes first
 HOLD = 20.0                   # aim: an answered request waits no longer than this for room in RAM
 
 _SSL_CTX = None
@@ -294,6 +295,81 @@ class FileSink(object):
                 pass
         finally:
             self.f.close()
+
+
+class Spilled(object):
+    """Stands in for a block of a piece that waits in the :class:`SpillFile` instead of in RAM."""
+    __slots__ = ('slot', 'size')
+
+    def __init__(self, slot, size):
+        self.slot = slot
+        self.size = size
+
+    def __len__(self):
+        return self.size
+
+
+class SpillFile(object):
+    """Holds blocks that arrived before their turn, on the drive next to the download.
+
+    The download itself stays strictly in order: its size is what a resume, a kill of Kodi and
+    playing while downloading rely on (and exFAT would fill every gap with zeros first). This
+    file is scratch space: it means nothing without the running download, and goes with it.
+    """
+
+    def __init__(self, path, capacity):
+        self.path = path
+        self.slots = max(0, int(capacity)) // BLOCK
+        self.capacity = self.slots * BLOCK
+        self.f = None
+        self.free = []
+        self.top = 0
+
+    @property
+    def full(self):
+        return not self.free and self.top >= self.slots
+
+    def put(self, data):
+        if self.f is None:
+            self.f = open(self.path, 'w+b', buffering=0)
+        slot = self.free[-1] if self.free else self.top
+        self.f.seek(slot * BLOCK)
+        view = memoryview(data)
+        while view:
+            n = self.f.write(view)
+            if not n:
+                raise OSError(errno.EIO, 'write returned 0')
+            view = view[n:]
+        if self.free:
+            self.free.pop()
+        else:
+            self.top += 1
+        return Spilled(slot, len(data))
+
+    def get(self, ref):
+        self.f.seek(ref.slot * BLOCK)
+        out = b''
+        while len(out) < ref.size:
+            data = self.f.read(ref.size - len(out))
+            if not data:
+                raise OSError(errno.EIO, 'the temporary file is too short')
+            out += data
+        return out
+
+    def release(self, ref):
+        self.free.append(ref.slot)
+
+    def close(self):
+        f, self.f = self.f, None
+        if f is not None:
+            try:
+                f.close()
+            except OSError:
+                pass
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
 
 
 class NullSink(object):
@@ -656,13 +732,15 @@ def _median(values):
 
 
 class Segment(object):
-    __slots__ = ('start', 'recv', 'end', 'chunks', 'worker', 'last', 'since', 'recv_since', 'answered', 'tries')
+    __slots__ = ('start', 'recv', 'end', 'chunks', 'worker', 'last', 'since', 'recv_since', 'answered', 'tries',
+                 'spilled')
 
     def __init__(self, start, end):
         self.start = start      # first byte not yet written to disk
         self.recv = start       # next byte expected from the network
         self.end = end          # exclusive; shrinks when another connection takes the tail
         self.chunks = []
+        self.spilled = 0        # how many of the first chunks are on the drive (Spilled)
         self.tries = 0          # times another connection took it over
         self.assigned(None)
 
@@ -692,7 +770,7 @@ class Downloader(object):
 
     def __init__(self, url_provider, sink, size=None, connections=8,
                  max_buffer=192 * MB, stall_timeout=180, log=None, write_stall_timeout=90,
-                 max_rate=0, service='premiumize', stream=False):
+                 max_rate=0, service='premiumize', stream=False, spill=None):
         self.url_provider = url_provider
         self.service = service      # who serves the file, for status notes
         # Streaming: a player waits for the first unwritten byte, so start with
@@ -723,6 +801,13 @@ class Downloader(object):
         self.retired = 0            # connections dropped after the server pushed back
         self.started_at = None
         self.start_offset = 0
+
+        # Pieces that arrive before their turn go here once they fill half the RAM (None: RAM only).
+        self.spill = spill
+        self._spill_on = spill is not None and spill.slots > 0
+        self._spilled = 0           # bytes of the pieces that are there now
+        self._spill_total = 0
+        self._spill_time = 0.0
 
         self._stop = threading.Event()
         self._conns = set()
@@ -791,6 +876,7 @@ class Downloader(object):
         with self.cond:
             buffered = sum(s.recv - s.start for s in self.segments)
             have = self.written + buffered
+            buffered -= self._spilled       # from here on: what is in RAM
             size = self.size
             speed = self._speed
             live = max(0, self.connections - self.retired) if self.ranges else 1
@@ -849,6 +935,8 @@ class Downloader(object):
             try:
                 writer = self._writer_thread
                 if writer is None or not writer.is_alive():   # never touch a file mid-hung-write
+                    if self.spill is not None:
+                        self.spill.close()
                     self.sink.close()
             except OSError as exc:
                 if self.state == 'done':
@@ -1041,12 +1129,13 @@ class Downloader(object):
         if now - self._last_status_log >= 60:
             self._last_status_log = now
             with self.cond:
-                buffered = sum(x.recv - x.start for x in self.segments)
+                buffered = self._in_ram()
             self.log('status: net %.1f MB/s (best %.1f), disk %.1f MB/s, %d MB waiting, %d/%d connections '
-                     'active, %d retrying, %d taken over, %d reconnects%s' % (
+                     'active, %d retrying, %d taken over, %d reconnects%s%s' % (
                          self._speed / MB, self._best_speed / MB, self._write_speed / MB, buffered // MB,
                          self.active, self.connections - self.retired, self.retrying, self.takeovers,
                          self.reconnects,
+                         ', %d MB went over the temporary file' % (self._spill_total // MB) if self._spill_total else '',
                          ', the server takes %.1f s to answer a request: asking for %d MB at a time' % (
                              self.answer_time, self.chunk // MB) if self.slow_answers else ''))
         if (self.max_rate or not self._best_speed or self._speed >= self._best_speed * 0.5
@@ -1054,7 +1143,7 @@ class Downloader(object):
             self._slow_since = None
             return
         with self.cond:
-            buffered = sum(x.recv - x.start for x in self.segments)
+            buffered = self._in_ram()
         if buffered >= self.max_buffer * 0.5 or self.retrying:
             self._slow_since = None         # the drive or failing connections explain it
             return
@@ -1098,6 +1187,10 @@ class Downloader(object):
         # Worst-case RAM: every segment except the head (which is flushed as it arrives).
         return sum(s.end - s.start for s in self.segments[1:])
 
+    def _in_ram(self):
+        """Received bytes held in RAM (lock held)."""
+        return sum(s.recv - s.start for s in self.segments) - self._spilled
+
     def _full(self):
         return time.time() - self._sink_full <= FULL_RECENTLY
 
@@ -1109,7 +1202,7 @@ class Downloader(object):
         runs out of memory stutters, freezes and in the end kills Kodi.
         """
         if not self._full():
-            return self.max_buffer
+            return self.max_buffer + (self.spill.capacity if self._spill_on else 0)
         return min(self.max_buffer, max(self.max_buffer // 4, 2 * self.chunk))
 
     def _room(self, seg, n=1):
@@ -1122,6 +1215,11 @@ class Downloader(object):
         head = self.segments[0] if self.segments else seg
         if seg is head:
             return True
+        if self.spill is not None:
+            # Pieces are handed out past what fits in RAM, counting on the drive to take them.
+            # The head piece is always let in, so leave room for the rest of it, and of the next head.
+            ahead = sum(s.remaining for s in self.segments[:2] if s is not seg)
+            return self._in_ram() + n + ahead <= self.max_buffer
         if not self._ahead:
             return seg.recv + n <= head.end + self.max_buffer + self._chunk_cap()
         most = self._allowance()
@@ -1458,14 +1556,62 @@ class Downloader(object):
             else:
                 conn.close()
 
+    def _pick_spill(self):
+        """(piece, its next blocks for the temporary file) or None (lock held).
+
+        Only while the drive has nothing to do for the head piece, and only once the pieces
+        behind it fill half the RAM: a download whose pieces arrive in turn never gets here.
+        The last piece goes first: it is needed latest.
+        """
+        if not self._spill_on or self.spill.full or self._in_ram() < self.max_buffer // 2:
+            return None
+        for seg in reversed(self.segments[1:]):
+            if len(seg.chunks) - seg.spilled >= 4:
+                return seg, seg.chunks[seg.spilled:seg.spilled + SPILL_BLOCKS]
+        return None
+
+    def _do_spill(self, seg, blocks):
+        t0 = time.time()
+        done = []
+        problem = None
+        for data in blocks:
+            if self.spill.full or self._stop.is_set():
+                break
+            self._writing_since = time.time()
+            try:
+                done.append(self.spill.put(data))
+            except OSError as exc:      # e.g. no space: carry on with RAM only
+                problem = 'writing it failed: %s' % exc
+                break
+            finally:
+                self._writing_since = None
+        with self.cond:
+            seg.chunks[seg.spilled:seg.spilled + len(done)] = done
+            seg.spilled += len(done)
+            n = sum(len(x) for x in done)
+            self._spilled += n
+            self._spill_total += n
+            self._spill_time += time.time() - t0
+            rate = self._spill_total / max(self._spill_time, 0.001)
+            if not problem and self._spill_total >= 32 * MB and rate < 2 * self._speed:
+                # Every byte that goes this way is written twice: a slow drive can't spare that.
+                problem = 'the drive writes only %.0f MB/s' % (rate / MB)
+            if problem:
+                self._spill_on = False
+            self.cond.notify_all()
+        if problem:
+            self.log('temporary file for pieces ahead of their turn: off, %s' % problem)
+
     def _writer(self):
         try:
             while True:
+                spill = None
                 with self.cond:
                     while True:
                         head = self.segments[0] if self.segments else None
                         if head is not None and head.chunks:
                             chunks, head.chunks = head.chunks, []
+                            head.spilled = 0
                             break
                         if head is not None and head.start >= head.end:
                             self.segments.pop(0)
@@ -1475,10 +1621,25 @@ class Downloader(object):
                         if self.error is not None or self._stop.is_set():
                             # Whatever the head had is flushed; the rest is re-fetched on resume.
                             return
+                        spill = self._pick_spill()
+                        if spill:
+                            break
                         self.cond.wait(0.5)
-                n = 0
+                if spill:
+                    self._do_spill(*spill)
+                    continue
+                n = back = 0
                 try:
                     for data in chunks:
+                        if isinstance(data, Spilled):
+                            ref = data
+                            try:
+                                data = self.spill.get(ref)
+                            except OSError as exc:      # what is in the download itself is fine: a retry resumes
+                                self._fail(DownloadError('Reading the temporary file failed: %s' % exc))
+                                return
+                            self.spill.release(ref)
+                            back += ref.size
                         if self._sink_wait is not None:
                             self._sink_wait(len(data), self._stop)
                             if self._stop.is_set():
@@ -1493,12 +1654,18 @@ class Downloader(object):
                     return
                 with self.cond:
                     self.written += n
+                    self._spilled -= back
                     head.start += n
                     if head.start >= head.end and self.segments and self.segments[0] is head:
                         self.segments.pop(0)
                     self.cond.notify_all()
         except Exception as exc:  # never die silently
             self._fail(DownloadError('Writer crashed: %s' % exc, permanent=True))
+        finally:
+            # At once, not after the connections have ended: a slow server can hold those for
+            # seconds, and Kodi may be gone by then.
+            if self.spill is not None:
+                self.spill.close()
 
     # ------------------------------------------------------------ single connection
 

@@ -4,6 +4,12 @@ _PROPS = {}
 YESNO, SELECT, INPUT = [], [], []     # queued answers for dialogs (tests)
 ASKED = []                          # (heading, text) of every yes/no dialog shown
 MENUS = []                          # options of every context menu shown
+LISTS = []                          # (heading, [(label, second line)], preselected) of every list to pick from
+MULTI = []                          # queued answers for lists with boxes to tick
+
+
+def _texts(options):
+    return [(o.getLabel(), o.getLabel2()) if isinstance(o, ListItem) else (o, '') for o in options]
 
 
 class Window(object):
@@ -62,8 +68,14 @@ class Dialog(object):
         return YESNO.pop(0) if YESNO else True
 
     def select(self, heading, options, *a, **k):
-        print('    [select dialog]', heading, '|', options)
+        LISTS.append((heading, _texts(options), None))
+        print('    [select dialog]', heading, '|', _texts(options))
         return SELECT.pop(0) if SELECT else -1
+
+    def multiselect(self, heading, options, autoclose=0, preselect=(), useDetails=False):
+        LISTS.append((heading, _texts(options), list(preselect)))
+        print('    [tick dialog]', heading, '|', _texts(options), preselect)
+        return MULTI.pop(0) if MULTI else None
 
     def contextmenu(self, options):
         print('    [context menu]', options)
@@ -97,6 +109,9 @@ class ListItem(object):
 
     def getLabel(self):
         return self.label
+
+    def getLabel2(self):
+        return self.label2
 
     def setArt(self, art):
         pass

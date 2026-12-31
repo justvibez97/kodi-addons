@@ -154,7 +154,7 @@ class Handler(BaseHTTPRequestHandler):
         job_id = args.get('id')
         if cmd == 'enqueue':
             return mgr.enqueue(args['items'], args['root'], start_id=args.get('start_id'))
-        if cmd == 'start_now':
+        if cmd == 'start_now' and job_id:
             return mgr.start_now(job_id)
         if cmd == 'set_duration':
             return mgr.set_duration(job_id, args.get('duration'))
@@ -166,6 +166,8 @@ class Handler(BaseHTTPRequestHandler):
             return mgr.buffer_cancel(args.get('sid'))
         simple = {'pause': mgr.pause, 'resume': mgr.resume, 'cancel': mgr.cancel,
                   'delete_local': mgr.delete_local, 'forget': mgr.forget}
+        if args.get('ids'):             # the files of a disc
+            return mgr.each(mgr.start_now if cmd == 'start_now' else simple[cmd], args['ids'])
         if cmd in simple:
             return simple[cmd](job_id)
         bulk = {'pause_all': mgr.pause_all, 'resume_all': mgr.resume_all,

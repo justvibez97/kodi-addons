@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """A tiny stand-in for the premiumize.me API + download servers, for local testing.
 
-python -I mock_premiumize.py VIDEO_FILE [port] [MB/s per connection]
+python -I mock_premiumize.py VIDEO_FILE [port] [MB/s per connection] [folder to put in the cloud]
 
 API key: "testkey". GET /ctl?rate=N changes the per-connection speed (MB/s),
 /ctl?stats=1 shows request counts.
@@ -13,6 +13,9 @@ import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from make_disc import AC3, HEVC, TRUEHD, mpls  # noqa: E402
 
 VIDEO = sys.argv[1]
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 52990
@@ -44,26 +47,58 @@ TREE = {
     'idx': ('index.bdmv', 'fbdmv', 'file', b'INDX0300' + b'\x00' * 120),
     'mobj': ('MovieObject.bdmv', 'fbdmv', 'file', b'MOBJ0300' + b'\x00' * 200),
     'fpl': ('PLAYLIST', 'fbdmv', 'folder', None),
-    'mpls': ('00000.mpls', 'fpl', 'file', b'MPLS0300' + b'\x01' * 300),
+    'mpls': ('00000.mpls', 'fpl', 'file', mpls([('00000', 0, 7260)], video=(HEVC, 8, 1), subs=['eng', 'ara'],
+                                               audio=[(TRUEHD, 'eng'), (AC3, 'fra')], chapters=12)),
+    'mpls1': ('00001.mpls', 'fpl', 'file', mpls([('00001', 0, 1500)], subs=['eng'])),
+    'mpls2': ('00002.mpls', 'fpl', 'file', mpls([('00002', 0, 8)])),
     'fci': ('CLIPINF', 'fbdmv', 'folder', None),
     'clpi0': ('00000.clpi', 'fci', 'file', b'HDMV0300' + b'\x02' * 400),
     'clpi1': ('00001.clpi', 'fci', 'file', b'HDMV0300' + b'\x03' * 400),
     'fst': ('STREAM', 'fbdmv', 'folder', None),
     'm2ts0': ('00000.m2ts', 'fst', 'file', 'video'),
     'm2ts1': ('00001.m2ts', 'fst', 'file', 'video'),
+    'm2tslogo': ('00002.m2ts', 'fst', 'file', b'logo' * 2000),
     'fcert': ('CERTIFICATE', 'fdisc', 'folder', None),
     'certid': ('id.bdmv', 'fcert', 'file', b'BDID0300' + b'\x00' * 50),
     'fdisc2': ('Other.Film.2019.BLURAY-GRP', 'root', 'folder', None),
     'fbdmv2': ('BDMV', 'fdisc2', 'folder', None),
     'idx2': ('index.bdmv', 'fbdmv2', 'file', b'INDX0200' + b'\x00' * 120),
+    'fpl2': ('PLAYLIST', 'fbdmv2', 'folder', None),
+    'mplsbad': ('00000.mpls', 'fpl2', 'file', b'MPLS0300' + b'\x01' * 300),
     'fst2': ('STREAM', 'fbdmv2', 'folder', None),
     'm2ts2': ('00000.m2ts', 'fst2', 'file', 'video'),
+    # A DVD
+    'fdvd': ('Old.Film.1999.DVD9-GRP', 'root', 'folder', None),
+    'fvts': ('VIDEO_TS', 'fdvd', 'folder', None),
+    'ifo': ('VIDEO_TS.IFO', 'fvts', 'file', b'DVDVIDEO-VMG' + b'\x00' * 100),
+    'vob0': ('VIDEO_TS.VOB', 'fvts', 'file', 'video'),
+    'vob1': ('VTS_01_1.VOB', 'fvts', 'file', 'video'),
 }
 
 
-def size_of(item_id):
+def add_folder(path, parent='root'):
+    """Put a real folder in the cloud (such as a disc from make_disc.py). A source that is text is a path."""
+    item_id = 'real%d' % len(TREE)
+    TREE[item_id] = (os.path.basename(path), parent, 'folder', None)
+    for name in sorted(os.listdir(path)):
+        full = os.path.join(path, name)
+        if os.path.isdir(full):
+            add_folder(full, item_id)
+        else:
+            TREE['real%d' % len(TREE)] = (name, item_id, 'file', full)
+
+
+if len(sys.argv) > 4:
+    add_folder(os.path.abspath(sys.argv[4]))
+
+
+def path_of(item_id):
     src = TREE[item_id][3]
-    return os.path.getsize(VIDEO) if src == 'video' else len(src)
+    return VIDEO if src == 'video' else src if isinstance(src, str) else None
+
+
+def size_of(item_id):
+    return os.path.getsize(path_of(item_id)) if path_of(item_id) else len(TREE[item_id][3])
 
 
 def entry(item_id):
@@ -185,10 +220,11 @@ class Handler(BaseHTTPRequestHandler):
             STATE['active'] += 1
             STATE['peak'] = max(STATE['peak'], STATE['active'])
         try:
-            if src != 'video':
+            path = path_of(item_id)
+            if not path:
                 self.wfile.write(src[start:end + 1])
                 return
-            with open(VIDEO, 'rb') as f:
+            with open(path, 'rb') as f:
                 f.seek(start)
                 sent, t0 = 0, time.time()
                 while sent < length:

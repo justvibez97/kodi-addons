@@ -8,11 +8,12 @@ import urllib.request
 
 import xbmcvfs
 
-from . import bufstream, common, engine, sources, storage
+from . import bufstream, common, discs, engine, sources, storage
 from .api import ApiError
 
 ORDER = {'downloading': 0, 'queued': 1, 'paused': 2, 'failed': 3, 'done': 4}
 SPACE_MARGIN = 200 * 1024 * 1024
+SPILL_SIZE = 512 * 1024 * 1024      # temporary file for pieces that arrive before their turn
 MAX_AUTO_RETRIES = 6
 
 
@@ -124,6 +125,10 @@ class Manager(object):
         self.save(force=True)
 
     # ------------------------------------------------------------- persistence
+
+    @staticmethod
+    def _spill_path(part):
+        return part + '.ahead'
 
     @staticmethod
     def _part_size(job):
@@ -380,6 +385,9 @@ class Manager(object):
                 job_id = it['id']
                 job = self.jobs.get(job_id)
                 if job is not None:
+                    if it.get('disc') and job.get('disc'):
+                        # Chosen again: how much of the disc was chosen may have changed, not where it is.
+                        job['disc'] = dict(it['disc'], root=job['disc']['root'])
                     if job['status'] == 'done' and os.path.exists(job['dest']):
                         skipped.append(job_id)
                         continue
@@ -466,6 +474,20 @@ class Manager(object):
                 self._touch()
         self.tick()
 
+    def each(self, command, job_ids):
+        """Do something to several jobs (a disc's files) at once: none starts because another stopped."""
+        with self.lock:
+            if command == self.start_now:
+                front = min([j.get('prio', 0) for j in self.jobs.values()] or [0]) - len(job_ids)
+                for n, job_id in enumerate(job_ids):
+                    if job_id in self.jobs:
+                        self.jobs[job_id]['prio'] = front + n
+                        if self.jobs[job_id]['status'] in ('paused', 'failed'):
+                            self.jobs[job_id].update(status='queued', error=None, retries=0, retry_at=None)
+                job_ids = job_ids[:1]
+            for job_id in job_ids:
+                command(job_id)
+
     def pause_all(self):
         for job_id in list(self.jobs):
             if self.jobs[job_id]['status'] in ('queued', 'downloading'):
@@ -490,6 +512,7 @@ class Manager(object):
             self.jobs.pop(job_id, None)
             self._touch()
         self._remove_file(job['part'])
+        self._remove_file(self._spill_path(job['part']))
 
     def delete_local(self, job_id):
         with self.lock:
@@ -497,7 +520,7 @@ class Manager(object):
             self._touch()
         if job is None:
             return
-        for path in [job['dest'], job['part']] + list(job.get('sub_paths') or []):
+        for path in [job['dest'], job['part'], self._spill_path(job['part'])] + list(job.get('sub_paths') or []):
             self._remove_file(path)
         self._remove_empty_dirs(os.path.dirname(job['dest']))
 
@@ -510,7 +533,10 @@ class Manager(object):
 
     def clear_finished(self):
         with self.lock:
-            for job_id in [j for j, job in self.jobs.items() if job['status'] == 'done']:
+            # A disc is finished when all its files are.
+            busy = set(discs.root_of(job) for job in self.jobs.values() if job['status'] != 'done')
+            for job_id in [j for j, job in self.jobs.items()
+                           if job['status'] == 'done' and (not job.get('disc') or discs.root_of(job) not in busy)]:
                 self.jobs.pop(job_id, None)
             self._touch()
 
@@ -652,6 +678,7 @@ class Manager(object):
                     'This drive is FAT32, which can\'t store files over 4 GB (this one is %s). '
                     'Reformat it as exFAT or NTFS, or choose another folder.' % common.human_gb(size),
                     permanent=True)
+            self._remove_file(self._spill_path(part))       # left behind when Kodi was killed
             need = size - self._part_size(job)
             free = storage.free_space(folder)
             if free is not None and free < need + SPACE_MARGIN:
@@ -672,12 +699,14 @@ class Manager(object):
             if runner.stopping:
                 raise engine.Stopped()
 
+            spare = SPILL_SIZE if free is None else min(SPILL_SIZE, free - need - SPACE_MARGIN)
             sink = engine.FileSink(part, resume=True)
             dl = engine.Downloader(
                 lambda refresh: self.link(job_id, refresh), sink, size=size,
                 connections=connections, service=sources.service_name(job_id),
                 max_buffer=max(32, common.setting_int('buffer_mb', 192)) * engine.MB,
                 max_rate=max(0, common.setting_int('max_speed', 0)) * engine.MB,
+                spill=engine.SpillFile(self._spill_path(part), spare),
                 log=lambda m: common.log('%s: %s' % (name, m)))   # rare events only: worth keeping in the log
             runner.dl = dl
             if runner.stopping:
@@ -768,6 +797,7 @@ class Manager(object):
                 part = None
         if part:
             self._remove_file(part)
+            self._remove_file(self._spill_path(part))
         self.save(force=True)
 
     def _failed(self, job_id, message, permanent):

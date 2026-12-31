@@ -12,7 +12,7 @@ import xbmcgui
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resources', 'lib'))
 
-from pmdl import common, netcheck, playsafe, sources  # noqa: E402
+from pmdl import common, discs, netcheck, playsafe, sources  # noqa: E402
 from pmdl.manager import Manager  # noqa: E402
 from pmdl.server import LocalServer  # noqa: E402
 
@@ -102,12 +102,12 @@ def bar_text(jobs, buffers=()):
     size = job['size'] or 1
     have = job.get('have', 0)
     pct = have * 100.0 / size
-    if job.get('phase') in (None, 'starting') and not speed:
+    if job.get('phase') in (None, 'starting') and not speed and not job.get('files_done'):
         heading = 'Starting download'
         detail = job['name']
     else:
         # Skins show the percentage themselves (from the bar's value).
-        heading = 'Downloading  ·  %s' % common.human_speed(speed)
+        heading = 'Downloading  ·  %s' % common.human_speed(speed) if speed else 'Downloading'
         detail = '%s  ·  %s of %s' % (job['name'], common.human_gb(have), common.human_gb(size))
         if job.get('eta') is not None:
             detail += '  ·  %s left' % common.human_eta(job['eta'])
@@ -121,17 +121,28 @@ def bar_text(jobs, buffers=()):
     return pct, heading, detail
 
 
-def announce(kind, job, player, jobs=()):
+def announce_all(events, player, jobs):
+    """Tell what finished or failed. A disc is one download: one notice, when its last file is through."""
+    told = set()
+    for kind, job in events:
+        root = discs.root_of(job)
+        if not root:
+            announce(kind, job, player)
+        elif root not in told:
+            told.add(root)
+            disc = discs.find(discs.combine(jobs, time.time()), 'disc:' + root)
+            if disc is None:
+                continue
+            if disc['status'] == 'done':
+                common.notify('Play it from Downloads.', '%s ready: %s' % (
+                    'Disc' if discs.whole(disc['parts']) else 'Download', disc['name']), 8000)
+            elif disc['status'] == 'failed' and not disc['retry_at']:
+                common.notify(disc['error'], 'Download failed: %s' % disc['name'], 8000)
+
+
+def announce(kind, job, player):
     if kind == 'failed':
         common.notify(job.get('error') or 'Unknown error', 'Download failed: %s' % job['name'], 8000)
-        return
-    disc = job.get('disc')
-    if disc:
-        # A disc is ready when its last stream is: one notice, not one per stream.
-        parts = [j for j in jobs if (j.get('disc') or {}).get('root') == disc['root']]
-        last = max([j.get('finished') or 0 for j in parts] or [0])
-        if parts and all(j['status'] == 'done' for j in parts) and (job.get('finished') or 0) >= last:
-            common.notify('Play it from Downloads > Play disc.', 'Disc ready: %s' % disc.get('name'), 8000)
         return
     mode = common.setting_int('on_complete', 0)
     if mode == 2:
@@ -489,7 +500,8 @@ def main():
             except Exception as exc:
                 common.log('keep awake: %s' % exc)
 
-            text = bar_text(jobs, buffers)
+            entries = discs.combine(jobs, time.time())      # a disc counts as one download
+            text = bar_text(entries, buffers)
             show_bar = (text is not None and common.setting_bool('progress_bg') and
                         (common.setting_bool('progress_bg_playback') or not player.isPlayingVideo()))
             current = playing_buffer(buffers, playing)
@@ -500,14 +512,14 @@ def main():
             else:
                 bar.hide()
 
-            while manager.events:
-                kind, job = manager.events.pop(0)
-                announce(kind, job, player, manager.snapshot())
+            events = [manager.events.pop(0) for _ in range(len(manager.events))]
+            if events:
+                announce_all(events, player, manager.snapshot())
 
             # Refresh the Downloads list only when a job changes state: every
             # refresh re-runs the plugin, and Kodi shows its busy spinner meanwhile.
             # Live numbers are in the progress bar and the progress window.
-            sig = tuple((j['id'], j['status']) for j in jobs) + tuple(
+            sig = tuple((j['id'], j['status'], len(j.get('parts') or ())) for j in entries) + tuple(
                 (b['sid'], b['prefill'], b['kept'], b['playing'], b['full'], bool(b['error'])) for b in buffers)
             if sig != last_sig and last_sig is not None and viewing_downloads():
                 xbmc.executebuiltin('Container.Refresh')

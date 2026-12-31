@@ -39,7 +39,7 @@
         </assets>
     </extension>
 </addon>
-<addon id="plugin.video.premiumize.downloader" name="Debrid Downloader" version="1.2.7" provider-name="justvibez97">
+<addon id="plugin.video.premiumize.downloader" name="Debrid Downloader" version="1.2.8" provider-name="justvibez97">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
     </requires>
@@ -55,7 +55,9 @@
         <license>MIT</license>
         <website>https://github.com/justvibez97/kodi-addons</website>
         <source>https://github.com/justvibez97/kodi-addons</source>
-        <news>1.2.7: Much faster from a server that is slow to answer. For some files premiumize's server takes several seconds to answer each request and then sends at full speed; the add-on asked for small pieces, so its connections mostly waited. It now measures the wait, asks for longer pieces, and sends the next request before there is room for its data, without using more memory. Small files no longer get stuck on such a server: a connection still waiting for its answer was taken for dead after 6 seconds and the piece was asked for again, over and over.
+        <news>1.2.8: A Blu-ray or DVD disc from premiumize is now one download: one line in Downloads, one progress, one notice, and pause, resume, cancel and delete for the whole disc. "Download folder..." on a Blu-ray offers "Film only", "Whole disc" or "Choose files...", where every file says what it is (main film, episode, extra, menu clips) with its length, picture, size, sound and subtitle languages, read from the disc itself. Sound and subtitles are inside the video files, so "Film only" has all of them, without the disc's menus. Downloads > long-press a disc > "Add or remove files..." changes the choice later, and "Choose a video to play..." lists what is on the drive. DVDs still download whole; Real-Debrid discs are not covered.
+Downloads from a server that is slow to answer keep all connections busy: pieces that arrive before their turn now wait in a temporary file next to the download (512 MB at most) instead of filling the memory while the other connections pause. It is deleted when the download ends or stops.
+1.2.7: Much faster from a server that is slow to answer. For some files premiumize's server takes several seconds to answer each request and then sends at full speed; the add-on asked for small pieces, so its connections mostly waited. It now measures the wait, asks for longer pieces, and sends the next request before there is room for its data, without using more memory. Small files no longer get stuck on such a server: a connection still waiting for its answer was taken for dead after 6 seconds and the piece was asked for again, over and over.
 The device stays awake while something is downloading or pre-buffering: no screensaver and no sleep, as long as Kodi is on the screen. After 10 minutes without a button press the screen goes black to spare the display; any button brings the picture back. When the download is done, paused or gets no data for 10 minutes, the device sleeps as usual. Settings > Playback > "Keep the device awake while downloading" (on).
 Playing from a buffer needs much less memory: once the buffer on the drive is full, the add-on keeps about 50 MB in memory instead of about 180. On a Shield, whose 3 GB are shared by everything, running out of memory made the picture stutter and could freeze the device.
 1.2.6: Resuming a buffered video no longer stutters for the first minute. Kodi keeps a large cache of its own, so it stops well behind where the add-on had read to; resuming then asked for data just before the kept buffer, and the add-on fetched it again over one slow connection while the buffer sat unused. It now keeps enough behind the picture for the size of Kodi's cache, and goes back to buffered data as soon as it reaches it. After a seek, a leftover request no longer pulls the read-ahead back.

@@ -86,12 +86,13 @@ settings and downloads carry over.
 | Go on with a buffered video later | Just stop. Its buffer stays (top of **Downloads**: *stopped at …*); select it there, or **Stream with buffer** again → **Resume from …** |
 | Switch Kodi's refresh-rate matching off or on | Main menu → **Adjust refresh rate** (one click; off for a display that goes black with 24 Hz HDR) |
 | Download for later | Select → **Download only** (or long-press → *Download*) |
-| A whole season or folder | Long-press the folder → **Download whole folder** |
+| A whole season or folder | Long-press the folder → **Download folder...** |
 | See progress | Corner progress bar, **Downloads**, or **Show download progress** |
 | Pause / resume / cancel | **Downloads** → select the item |
 | Watch a downloaded file | Select it in your cloud (marked *downloaded*) or in **Downloads** |
 | A whole Real-Debrid torrent | Long-press the torrent → **Download whole torrent** |
-| A Blu-ray / DVD disc folder (premiumize) | Long-press → **Download whole folder**, then **Downloads → Play disc** once it is all on the drive |
+| A Blu-ray / DVD disc folder (premiumize) | Long-press → **Download folder...** → **Film only**, **Whole disc** or **Choose files...**; it is one line in **Downloads**. Select it there to play it |
+| Get more of a disc later, or drop a part | **Downloads** → long-press the disc → **Add or remove files...** |
 | Delete a downloaded video | Long-press → **Delete from device and cloud**: it goes from both |
 | Delete a cloud folder or torrent | Long-press → **Delete from premiumize cloud** / **Delete torrent from Real-Debrid**: copies downloaded from it go too |
 
@@ -100,6 +101,12 @@ always stream, or always stream with buffer), and set what happens when a downlo
 also cover connections, downloads running at once, subtitles, resume-on-start, and the stream
 buffer size (512 MB to 14 GB; above 3.5 GB it takes that much space on the drive, a pre-buffer takes
 longer, and data from before a seek stays around longer).
+
+What is on a Blu-ray comes from the disc's own playlists: which files are the film, its length, picture,
+sound and subtitle languages, and which are extras or menu clips. Sound and subtitles are inside the
+video files, so *Film only* has every language, but no disc menus: Kodi plays the film directly. *Whole
+disc* offers the film, any other title or the disc's menu. A DVD is always downloaded whole. A disc
+counts as one download: one progress, one notice, and pause, resume, cancel and delete act on all of it.
 
 *Stream with buffer* keeps its buffer file in the download folder (or Kodi's temp folder), as a hidden
 `.debrid-stream-….buf` file with a small `.json` index next to it. A look elsewhere in the file (a
@@ -131,5 +138,7 @@ only delete whole torrents, not single files from one. Search looks in both serv
 (`test_service.py`, `mock_premiumize.py`, Kodi stand-ins in `kodistub/`), the same for Real-Debrid
 (`test_realdebrid.py`, `mock_realdebrid.py`: code sign-in, token refresh, menus, download, stream,
 delete), *Stream with buffer* and *Pre-buffer* (`test_bufstream.py`: ring buffer, back-pressure,
-seeks, both mocks), and a test-video generator (`gen_avi.py`). The mocks are only used when the
+seeks, both mocks), discs (`test_disc_files.py`: reading playlists and naming the files; `test_disc.py`:
+choosing, one download per disc, playing, deleting), a generator for a small playable Blu-ray folder
+(`make_disc.py`, needs ffmpeg; `small_disc.zip` is one it made), and a test-video generator (`gen_avi.py`). The mocks are only used when the
 `PMDL_API_BASE` / `PMDL_RD_BASE` environment variables are set, which normal installs never do.
