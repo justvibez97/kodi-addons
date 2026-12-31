@@ -240,8 +240,13 @@ try:
     real, xbmcgui.DialogProgress = xbmcgui.DialogProgress, Window
     default.progress_window('disc:' + root1)
     xbmcgui.DialogProgress = real
-    check('now: Main film (file 1 of 3)' in Window.seen[0][1] and 'more waiting' not in Window.seen[0][1],
-          'progress window: %s' % Window.seen[0][1].replace('[CR]', ' | '))
+    shown = Window.seen[0][1].split('[CR]')
+    check(shown[0] == 'Some Movie (2020)  ·  Main film' and shown[1].endswith('%  ·  file 1 of 3')
+          and 'more waiting' not in shown[2], 'progress window: %s' % ' | '.join(shown))
+    long = dict(one[0], name='A.Very.Long.Name.Without.A.Year.COMPLETE.UHD.BLURAY-GROUP', size=74.9e9, have=65.5e9)
+    for now in ('Main film, part 1 of 2', 'Unnamed video 00900', 'Menus, logos and short clips'):
+        lines = default.now_lines(dict(long, now=now))
+        check(max(len(l) for l in lines) <= 46, 'each fits on one line: %s' % ' | '.join(lines))
 
     print('\n5. Pause, resume and start act on the whole disc')
     action(default.action_disc_job, root=root1, cmd='pause')

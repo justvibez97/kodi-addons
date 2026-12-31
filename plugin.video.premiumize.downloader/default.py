@@ -1818,12 +1818,19 @@ def action_job():
 
 # ======================================================================= progress window
 
-def now_text(job):
-    """Which file of a disc is coming down, for the progress window."""
+def now_lines(job):
+    """The name and size lines of the progress window; for a disc with which of its files is coming down.
+
+    Each fits on one line in the skins: a wrapped one would push the last line, the reason, out of view.
+    """
+    size = '%s of %s  ·  %d%%' % (common.human_gb(job.get('have', 0)), common.human_gb(job['size']),
+                                  int(job.get('have', 0) * 100.0 / (job['size'] or 1)))
     parts = job.get('parts') or []
     if len(parts) < 2 or not job.get('now'):
-        return ''
-    return '  ·  now: %s (file %d of %d)' % (job['now'], min(job['files_done'] + 1, len(parts)), len(parts))
+        return [short(job['name']), size]
+    now = job['now'].split(', part ')[0]
+    return ['%s  ·  %s' % (short(plain_name(job['name']), max(12, 41 - len(now))), now),
+            '%s  ·  file %d of %d' % (size, min(job['files_done'] + 1, len(parts)), len(parts))]
 
 
 def progress_window(job_id=None):
@@ -1860,11 +1867,9 @@ def progress_window(job_id=None):
                 finished_at = finished_at or time.time()
             elif st == 'downloading':
                 speed = job.get('speed') or 0
-                lines = [short(job['name']),
-                         '%s of %s  ·  %d%%%s' % (common.human_gb(have), common.human_gb(size), pct, now_text(job)),
-                         ('%s  ·  %s  ·  %s left' % (common.human_speed(speed), conns_text(job),
-                                                    common.human_eta(job.get('eta'))))
-                         if speed else 'Starting...  ·  %s' % conns_text(job)]
+                lines = now_lines(job) + [
+                    ('%s  ·  %s  ·  %s left' % (common.human_speed(speed), conns_text(job), common.human_eta(job.get('eta'))))
+                    if speed else 'Starting...  ·  %s' % conns_text(job)]
             else:
                 lines = [short(job['name']), '%s  ·  %d%%' % (st.capitalize(), pct), job.get('error') or '']
             if queued and len(lines) >= 3:
