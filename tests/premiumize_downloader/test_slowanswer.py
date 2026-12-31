@@ -12,6 +12,7 @@ import os
 import random
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -40,6 +41,7 @@ class S(object):
     wait = (6.0, 7.0)               # seconds before each answer
     line = 33 * MB                  # all connections together
     per_conn = 9 * MB
+    lame = 0.0                      # chance that a reply comes at a quarter of the speed
     cut = 0.0                       # chance that a reply is cut off midway
     hangup = 60.0                   # like nginx: a reader that stops for this long is dropped
     requests = 0
@@ -71,6 +73,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         self.end_headers()
         cut = a + random.randint(MB, 8 * MB) if random.random() < S.cut else None
+        per_conn = S.per_conn / (4.0 if random.random() < S.lame else 1.0)
         t0, sent = time.time(), 0
         while a <= b:
             if cut is not None and a >= cut:
@@ -82,7 +85,7 @@ class Handler(BaseHTTPRequestHandler):
                 now = time.time()
                 S.free_at = max(S.free_at, now - 0.05) + n / float(S.line)
                 pause = S.free_at - now
-            time.sleep(max(0, pause, sent / float(S.per_conn) - (now - t0)))
+            time.sleep(max(0, pause, sent / per_conn - (now - t0)))
             try:
                 self.wfile.write(data_at(a, n))
             except TimeoutError:
@@ -145,7 +148,8 @@ def serve():
     return 'http://127.0.0.1:%d/f' % srv.server_address[1]
 
 
-def download(engine, seconds, conns=8, ram=192 * MB, rate=None, size=None, stream=False, during=None):
+def download(engine, seconds, conns=8, ram=192 * MB, rate=None, size=None, stream=False, during=None,
+             spill=512 * MB, spill_dir=None):
     """Returns (finished, MB/s after the first 15 s, peak RAM in MB, sink, downloader, seconds used)."""
     S.size = size or S.size
     url, sink, logs = serve(), CheckSink(rate), []
@@ -153,8 +157,12 @@ def download(engine, seconds, conns=8, ram=192 * MB, rate=None, size=None, strea
         del_wait = None
     else:
         sink.wait_room_unused, del_wait = None, True
+    kw = {}
+    if hasattr(engine, 'SpillFile') and spill and not stream:      # as the manager does for downloads
+        kw['spill'] = engine.SpillFile(spill_dir or os.path.join(
+            tempfile.gettempdir(), 'pmdl-test-%d.ahead' % os.getpid()), spill)
     d = engine.Downloader(lambda refresh: url, sink, size=S.size, connections=conns, max_buffer=ram,
-                          log=logs.append, stream=stream)
+                          log=logs.append, stream=stream, **kw)
     if del_wait:
         d._sink_wait = None
     t = threading.Thread(target=d.run, daemon=True)
@@ -164,7 +172,7 @@ def download(engine, seconds, conns=8, ram=192 * MB, rate=None, size=None, strea
         time.sleep(0.1)
         now = time.time() - t0
         with d.cond:
-            peak = max(peak, sum(s.recv - s.start for s in d.segments))
+            peak = max(peak, sum(s.recv - s.start for s in d.segments) - getattr(d, '_spilled', 0))
         if at15 is None and now >= 15:
             at15 = (now, sink.offset)
         if during:
@@ -175,6 +183,7 @@ def download(engine, seconds, conns=8, ram=192 * MB, rate=None, size=None, strea
     d.stop()
     t.join(5)
     d.logs = logs
+    d.left_behind = bool(kw) and os.path.exists(kw['spill'].path)
     return done, speed, peak / MB, sink, d, used
 
 
@@ -199,6 +208,28 @@ def scenario(name, engine, seconds):
         done, speed, peak, sink, d, _ = download(engine, min(seconds, 35))
         return show(name, sink.bad == 0 and speed >= 27 and peak <= 192 + 16,
                     '%.1f MB/s of 33 (want 27+), peak RAM %d MB, %d bad blocks' % (speed, peak, sink.bad))
+    if name in ('uneven', 'evening', 'nospace', 'slowspill'):
+        # 2026-12-31: answers after 1-5 s and now and then a slow connection. The others filled the
+        # RAM and then waited for its piece. nospace: the temporary file can't be written.
+        S.wait, S.lame, S.line, S.per_conn = (1.0, 5.0), 0.12, 36 * MB, 12 * MB
+        kw = {}
+        if name == 'nospace':
+            kw['spill_dir'] = os.path.join(tempfile.gettempdir(), 'no-such-folder', 'x.ahead')
+        if name == 'slowspill' and hasattr(engine, 'SpillFile'):
+            put = engine.SpillFile.put
+            engine.SpillFile.put = lambda self, data: (time.sleep(len(data) / (20.0 * MB)), put(self, data))[1]
+        if name == 'evening':
+            S.cut = 0.1
+            kw['size'] = 900 * MB + 12345
+        done, speed, peak, sink, d, used = download(engine, 110 if name == 'evening' else seconds, **kw)
+        moved = getattr(d, '_spill_total', 0) // MB
+        ok = sink.bad == 0 and peak <= 192 + 12 + 4 and not d.left_behind and d.error is None
+        if name == 'evening':
+            ok = ok and done and sink.offset == S.size
+        if name in ('nospace', 'slowspill'):
+            ok = ok and any('off, ' in x for x in d.logs)
+        return show(name, ok, '%.1f MB/s of 36, peak RAM %d MB, %d MB over the temporary file, complete=%s, '
+                    '%d bad blocks, file left behind: %s' % (speed, peak, moved, done, sink.bad, d.left_behind))
     if name == 'small':             # small files (a disc has many): one wait each, not a tug of war
         size = 3 * MB // 2
         done, speed, peak, sink, d, used = download(engine, 40, size=size)
@@ -282,7 +313,7 @@ def scenario(name, engine, seconds):
     raise SystemExit('unknown scenario ' + name)
 
 
-ALL = ('speed', 'four', 'fast', 'small', 'end', 'drive', 'stream', 'paused', 'full', 'fullslow', 'changes')
+ALL = ('speed', 'four', 'fast', 'uneven', 'evening', 'nospace', 'slowspill', 'small', 'end', 'drive', 'stream', 'paused', 'full', 'fullslow', 'changes')
 
 
 def main():
