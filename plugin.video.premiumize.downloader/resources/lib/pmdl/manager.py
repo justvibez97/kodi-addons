@@ -13,6 +13,7 @@ from .api import ApiError
 
 ORDER = {'downloading': 0, 'queued': 1, 'paused': 2, 'failed': 3, 'done': 4}
 SPACE_MARGIN = 200 * 1024 * 1024
+SPILL_SIZE = 512 * 1024 * 1024      # temporary file for pieces that arrive before their turn
 MAX_AUTO_RETRIES = 6
 
 
@@ -124,6 +125,10 @@ class Manager(object):
         self.save(force=True)
 
     # ------------------------------------------------------------- persistence
+
+    @staticmethod
+    def _spill_path(part):
+        return part + '.ahead'
 
     @staticmethod
     def _part_size(job):
@@ -490,6 +495,7 @@ class Manager(object):
             self.jobs.pop(job_id, None)
             self._touch()
         self._remove_file(job['part'])
+        self._remove_file(self._spill_path(job['part']))
 
     def delete_local(self, job_id):
         with self.lock:
@@ -497,7 +503,7 @@ class Manager(object):
             self._touch()
         if job is None:
             return
-        for path in [job['dest'], job['part']] + list(job.get('sub_paths') or []):
+        for path in [job['dest'], job['part'], self._spill_path(job['part'])] + list(job.get('sub_paths') or []):
             self._remove_file(path)
         self._remove_empty_dirs(os.path.dirname(job['dest']))
 
@@ -652,6 +658,7 @@ class Manager(object):
                     'This drive is FAT32, which can\'t store files over 4 GB (this one is %s). '
                     'Reformat it as exFAT or NTFS, or choose another folder.' % common.human_gb(size),
                     permanent=True)
+            self._remove_file(self._spill_path(part))       # left behind when Kodi was killed
             need = size - self._part_size(job)
             free = storage.free_space(folder)
             if free is not None and free < need + SPACE_MARGIN:
@@ -672,12 +679,14 @@ class Manager(object):
             if runner.stopping:
                 raise engine.Stopped()
 
+            spare = SPILL_SIZE if free is None else min(SPILL_SIZE, free - need - SPACE_MARGIN)
             sink = engine.FileSink(part, resume=True)
             dl = engine.Downloader(
                 lambda refresh: self.link(job_id, refresh), sink, size=size,
                 connections=connections, service=sources.service_name(job_id),
                 max_buffer=max(32, common.setting_int('buffer_mb', 192)) * engine.MB,
                 max_rate=max(0, common.setting_int('max_speed', 0)) * engine.MB,
+                spill=engine.SpillFile(self._spill_path(part), spare),
                 log=lambda m: common.log('%s: %s' % (name, m)))   # rare events only: worth keeping in the log
             runner.dl = dl
             if runner.stopping:
@@ -768,6 +777,7 @@ class Manager(object):
                 part = None
         if part:
             self._remove_file(part)
+            self._remove_file(self._spill_path(part))
         self.save(force=True)
 
     def _failed(self, job_id, message, permanent):
