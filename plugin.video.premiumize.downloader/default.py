@@ -1346,8 +1346,7 @@ def action_delete_disc():
         lines.append('That includes the files on it that you did not download.')
     unfinished = [j for j in parts if j['status'] != 'done']
     if unfinished:
-        lines.append('[COLOR orange]%s %s cancelled.[/COLOR]' % (
-            _plural(len(unfinished), 'unfinished download'), 'is' if len(unfinished) == 1 else 'are'))
+        lines.append('[COLOR orange]Its unfinished download is cancelled.[/COLOR]')
     if not DIALOG.yesno(title, '[CR]'.join(lines), nolabel='Keep', yeslabel='Delete'):
         return
     if disc.get('cloud_id'):

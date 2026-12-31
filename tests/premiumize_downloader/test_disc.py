@@ -120,6 +120,20 @@ def asked():
     return xbmcgui.ASKED[-1][1] if xbmcgui.ASKED else ''
 
 
+def start_slowly(folder, name, job_id, choice=None):
+    """Start a disc's download; back while its first file is part-way, with a temporary file next to it."""
+    rate(0.5)
+    if choice is not None:
+        xbmcgui.SELECT.append(choice)
+    action(default.action_download_folder, id=folder, path=name)
+    settle()
+    job = jobs()[job_id]
+    with open(job['part'] + '.ahead', 'wb') as f:       # as the engine makes when pieces arrive early
+        f.write(b'x' * 1000)
+    check(job['status'] == 'downloading' and os.path.exists(job['part']), 'part-way: %s' % job['status'])
+    return job['part']
+
+
 def pm_names(fid):
     try:
         return sorted(e['name'] for e in sources.pm().folder_list(fid)['content'])
@@ -262,16 +276,25 @@ try:
     check(len(jobs()) == 3, '"Clear finished" keeps the finished files of an unfinished disc')
     mgr.jobs['m2ts1'].update(status='done')
 
-    print('\n7. Deleting one stream deletes the whole disc, from the drive and the cloud')
+    print('\n7. Deleting one stream deletes the whole disc, from the drive and the cloud, also while it downloads')
+    action(default.action_disc_job, root=root1, cmd='cancel')
+    settle()
+    part = start_slowly('fdisc', DISC1, 'm2ts0', choice=1)
     action(default.action_delete, id='m2ts0', name='00000.m2ts')
     check(asked().startswith('Delete the disc "%s"' % DISC1[:43]), 'asked: %s' % asked().replace('[CR]', ' | '))
     settle()
-    check(not os.path.exists(root1), 'disc folder gone from the drive')
+    check(not mgr.active() and not os.path.exists(part) and not os.path.exists(root1), 'disc folder gone from the drive')
     check(DISC1 not in pm_names('root'), 'disc folder gone from the cloud')
     check(not [j for j in jobs() if j.startswith('m2ts')], 'its downloads are gone from the list')
 
     print('\n8. A disc with nothing to leave out just asks; its cloud folder takes the drive copy along')
     root2 = os.path.join(DL, DISC2)
+    part = start_slowly('fdisc2', DISC2, 'm2ts2')
+    action(default.action_disc_job, root=root2, cmd='cancel')
+    settle()
+    check(not os.path.exists(part + '.ahead') and not os.path.exists(root2) and not jobs(), 'cancelled part-way: nothing left')
+    check(DISC2 in pm_names('root'), 'and still in the cloud')
+    rate(8)
     lists = len(xbmcgui.LISTS)
     action(default.action_download_folder, id='fdisc2', path=DISC2)
     check(len(xbmcgui.LISTS) == lists and 'Other Film (2019)' in asked(), 'asked: %s' % asked().replace('[CR]', ' | '))
