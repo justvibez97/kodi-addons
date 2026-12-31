@@ -140,5 +140,5 @@ only delete whole torrents, not single files from one. Search looks in both serv
 delete), *Stream with buffer* and *Pre-buffer* (`test_bufstream.py`: ring buffer, back-pressure,
 seeks, both mocks), discs (`test_disc_files.py`: reading playlists and naming the files; `test_disc.py`:
 choosing, one download per disc, playing, deleting), a generator for a small playable Blu-ray folder
-(`make_disc.py`, needs ffmpeg), and a test-video generator (`gen_avi.py`). The mocks are only used when the
+(`make_disc.py`, needs ffmpeg; `small_disc.zip` is one it made), and a test-video generator (`gen_avi.py`). The mocks are only used when the
 `PMDL_API_BASE` / `PMDL_RD_BASE` environment variables are set, which normal installs never do.

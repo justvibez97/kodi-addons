@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """Makes Blu-ray index files for tests, and with ffmpeg a small disc folder that Kodi plays.
 
-python make_disc.py FOLDER      a disc: a film in two files, an extra, a logo and a menu loop
+python make_disc.py FOLDER            a disc: a film in two files, an extra, a logo and a menu loop
+python make_disc.py FOLDER --small    the same, short and tiny: small_disc.zip, for a PC without ffmpeg
 """
 import json
 import os
@@ -137,11 +138,12 @@ def pgs(path, seconds, height, level):
             f.write(segment(sec + 2, 0x80, b''))
 
 
-def clip(root, number, text, seconds, audio, subs):
+def clip(root, number, text, seconds, audio, subs, small=False):
     """One video of a disc: a test picture with a clock and its name. Returns (first, last time) in s."""
     path = os.path.join(root, 'BDMV', 'STREAM', '%s.m2ts' % number)
     work = path + '.tmp'
-    cmd = ['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=24:duration=%d' % seconds]
+    cmd = ['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=%s:rate=24:duration=%d' % (
+        '320x180' if small else '1280x720', seconds)]
     for i, _a in enumerate(audio):
         cmd += ['-f', 'lavfi', '-i', 'sine=frequency=%d:duration=%d:sample_rate=48000' % (300 + 200 * i, seconds)]
     for i, _s in enumerate(subs):
@@ -152,8 +154,9 @@ def clip(root, number, text, seconds, audio, subs):
     pids = [0x1011] + [0x1100 + i for i in range(len(audio))] + [0x1200 + i for i in range(len(subs))]
     for i, pid in enumerate(pids):
         cmd += ['-streamid', '%d:%d' % (i, pid)]
-    cmd += ['-vf', "drawtext=text='%s':fontsize=90:fontcolor=white:box=1:boxcolor=black:x=60:y=80" % text,
-            '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '24', '-b:v', '3M', '-c:a', 'ac3', '-c:s', 'copy',
+    cmd += ['-vf', "drawtext=text='%s':fontsize=h/8:fontcolor=white:box=1:boxcolor=black:x=w/21:y=h/9" % text,
+            '-c:v', 'libx264', '-preset', 'slow' if small else 'ultrafast', '-g', '24',
+            '-b:v', '80k' if small else '3M', '-c:a', 'ac3', '-b:a', '32k' if small else '96k', '-c:s', 'copy',
             '-f', 'mpegts', '-mpegts_m2ts_mode', '1', path]
     subprocess.run(cmd, check=True)
     for i, _s in enumerate(subs):
@@ -170,16 +173,16 @@ def clip(root, number, text, seconds, audio, subs):
     return start, start + seconds
 
 
-def make(root, film=(60, 60)):
+def make(root, film=(60, 60), extra=70, small=False):
     for name in ('STREAM', 'CLIPINF', 'PLAYLIST'):
         os.makedirs(os.path.join(root, 'BDMV', name), exist_ok=True)
     audio, subs = ['eng', 'ara', 'jpn'], ['eng', 'ara']
-    parts = [('0080%d' % i,) + clip(root, '0080%d' % i, 'Film part %d' % (i + 1), sec, audio, subs)
+    parts = [('0080%d' % i,) + clip(root, '0080%d' % i, 'Film part %d' % (i + 1), sec, audio, subs, small)
              for i, sec in enumerate(film)]
     tracks = dict(audio=[(AC3, a) for a in audio], subs=subs)
-    extra = ('00010',) + clip(root, '00010', 'Extra', 70, ['eng'], [])
-    logo = ('00001',) + clip(root, '00001', 'Logo', 5, ['eng'], [])
-    lists = {'00800': mpls(parts, chapters=3, **tracks), '00010': mpls([extra]), '00001': mpls([logo]),
+    bonus = ('00010',) + clip(root, '00010', 'Extra', extra, ['eng'], [], small)
+    logo = ('00001',) + clip(root, '00001', 'Logo', 5, ['eng'], [], small)
+    lists = {'00800': mpls(parts, chapters=3, **tracks), '00010': mpls([bonus]), '00001': mpls([logo]),
              '00002': mpls([logo] * 20, menu=True)}
     for name, data in lists.items():
         with open(os.path.join(root, 'BDMV', 'PLAYLIST', name + '.mpls'), 'wb') as f:
@@ -190,4 +193,7 @@ def make(root, film=(60, 60)):
 
 
 if __name__ == '__main__':
-    make(sys.argv[1])
+    if '--small' in sys.argv[2:]:
+        make(sys.argv[1], film=(20, 20), extra=10, small=True)
+    else:
+        make(sys.argv[1])
