@@ -8,7 +8,7 @@ import urllib.request
 
 import xbmcvfs
 
-from . import bufstream, common, engine, sources, storage
+from . import bufstream, common, discs, engine, sources, storage
 from .api import ApiError
 
 ORDER = {'downloading': 0, 'queued': 1, 'paused': 2, 'failed': 3, 'done': 4}
@@ -380,6 +380,9 @@ class Manager(object):
                 job_id = it['id']
                 job = self.jobs.get(job_id)
                 if job is not None:
+                    if it.get('disc') and job.get('disc'):
+                        # Chosen again: how much of the disc was chosen may have changed, not where it is.
+                        job['disc'] = dict(it['disc'], root=job['disc']['root'])
                     if job['status'] == 'done' and os.path.exists(job['dest']):
                         skipped.append(job_id)
                         continue
@@ -466,6 +469,20 @@ class Manager(object):
                 self._touch()
         self.tick()
 
+    def each(self, command, job_ids):
+        """Do something to several jobs (a disc's files) at once: none starts because another stopped."""
+        with self.lock:
+            if command == self.start_now:
+                front = min([j.get('prio', 0) for j in self.jobs.values()] or [0]) - len(job_ids)
+                for n, job_id in enumerate(job_ids):
+                    if job_id in self.jobs:
+                        self.jobs[job_id]['prio'] = front + n
+                        if self.jobs[job_id]['status'] in ('paused', 'failed'):
+                            self.jobs[job_id].update(status='queued', error=None, retries=0, retry_at=None)
+                job_ids = job_ids[:1]
+            for job_id in job_ids:
+                command(job_id)
+
     def pause_all(self):
         for job_id in list(self.jobs):
             if self.jobs[job_id]['status'] in ('queued', 'downloading'):
@@ -510,7 +527,10 @@ class Manager(object):
 
     def clear_finished(self):
         with self.lock:
-            for job_id in [j for j, job in self.jobs.items() if job['status'] == 'done']:
+            # A disc is finished when all its files are.
+            busy = set(discs.root_of(job) for job in self.jobs.values() if job['status'] != 'done')
+            for job_id in [j for j, job in self.jobs.items()
+                           if job['status'] == 'done' and (not job.get('disc') or discs.root_of(job) not in busy)]:
                 self.jobs.pop(job_id, None)
             self._touch()
 
