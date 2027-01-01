@@ -276,6 +276,11 @@
                     <default>true</default>
                     <control type="toggle"/>
                 </setting>
+                <setting id="make_room" type="boolean" label="30340" help="30341">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
                 <setting id="keep_awake" type="boolean" label="30332" help="30333">
                     <level>0</level>
                     <default>true</default>

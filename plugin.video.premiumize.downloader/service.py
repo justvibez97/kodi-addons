@@ -102,6 +102,7 @@ def bar_text(jobs, buffers=()):
     size = job['size'] or 1
     have = job.get('have', 0)
     pct = have * 100.0 / size
+    room = any(j.get('making_room') for j in active)
     if job.get('phase') in (None, 'starting') and not speed and not job.get('files_done'):
         heading = 'Starting download'
         detail = job['name']
@@ -111,7 +112,9 @@ def bar_text(jobs, buffers=()):
         detail = '%s  ·  %s of %s' % (job['name'], common.human_gb(have), common.human_gb(size))
         if job.get('eta') is not None:
             detail += '  ·  %s left' % common.human_eta(job['eta'])
-        if job.get('note') and speed < 1024 * 1024:
+        if room:
+            heading += '  ·  slower while you use the menus'
+        elif job.get('note') and speed < 1024 * 1024:
             detail = '%s  ·  %s' % (job['name'], job['note'])     # slow or stalled: say why
     extra = len(active) - 1 + queued
     if extra:
@@ -445,6 +448,28 @@ class Awake(object):
             xbmc.executebuiltin('InhibitScreensaver(false)')
 
 
+class Courtesy(object):
+    """Downloads step aside while someone uses Kodi's menus, or waits for one to load."""
+
+    IDLE = 8            # seconds after the last button press
+    LOADING = 180       # a menu that is still loading this long after it isn't worth waiting for
+    BUSY = 'Container.IsUpdating | Window.IsActive(busydialog) | Window.IsActive(busydialognocancel)'
+
+    def __init__(self, manager):
+        self.manager = manager
+        self.on = False
+
+    def wanted(self, watching):
+        if watching or not self.manager.runners or not common.setting_bool('make_room'):
+            return False                # a video may be playing from the download: it needs the speed
+        idle = xbmc.getGlobalIdleTime()
+        return idle < self.IDLE or (idle < self.LOADING and xbmc.getCondVisibility(self.BUSY))
+
+    def tick(self, watching):
+        self.on = bool(self.wanted(watching))
+        self.manager.make_room(self.on)     # every time: a download may have started meanwhile
+
+
 def viewing_downloads():
     path = xbmc.getInfoLabel('Container.FolderPath')
     return path.startswith(DOWNLOADS_PATH) and not xbmc.getCondVisibility(
@@ -459,6 +484,7 @@ def main():
     watch = netcheck.Watch(addresses.get, common.log)
     awake = Awake()
     manager = Manager()
+    courtesy = Courtesy(manager)
     token = _token()
     server = LocalServer(manager, token, common.setting_int('server_port', 52770))
     common.HOME.setProperty(common.PROP_PORT, str(server.port))
@@ -525,8 +551,13 @@ def main():
                 xbmc.executebuiltin('Container.Refresh')
             last_sig = sig
 
-            if monitor.waitForAbort(1):
-                break
+            for _ in range(4):
+                try:
+                    courtesy.tick(player.isPlayingVideo())
+                except Exception as exc:
+                    common.log('making room: %s' % exc)
+                if monitor.waitForAbort(0.25):
+                    break
     finally:
         bar.hide()
         awake.stop()

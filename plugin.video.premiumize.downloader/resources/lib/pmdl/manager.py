@@ -13,6 +13,7 @@ from .api import ApiError
 
 ORDER = {'downloading': 0, 'queued': 1, 'paused': 2, 'failed': 3, 'done': 4}
 SPACE_MARGIN = 200 * 1024 * 1024
+ROOM_RATE = 5 * 1024 * 1024         # bytes/s for all downloads together while the menus are in use
 SPILL_SIZE = 512 * 1024 * 1024      # temporary file for pieces that arrive before their turn
 MAX_AUTO_RETRIES = 6
 
@@ -173,7 +174,7 @@ class Manager(object):
                         st = dl.stats()
                         item.update(have=st['have'], speed=st['speed'], eta=st['eta'],
                                     conns=st['connections'], retrying=st['retrying'],
-                                    phase=dl.state, note=st['note'],
+                                    phase=dl.state, note=st['note'], making_room=dl.making_room,
                                     written=st['written'], write_speed=st['write_speed'],
                                     buffered=st['buffered'], reconnects=st['reconnects'])
                     else:
@@ -581,6 +582,17 @@ class Manager(object):
         if self._dirty or (self.runners and now - self._saved_at > 5):
             self._dirty = True
             self.save()
+
+    def make_room(self, on):
+        """Slow the running downloads down while the menus are in use (or let them go again).
+
+        All add-ons share one Python: with a download at full speed on many connections, another
+        add-on's menu waits for its turn thousands of times (seen on the Shield, 2027-01-01).
+        """
+        with self.lock:
+            dls = [r.dl for r in self.runners.values() if r.dl is not None and r.dl.state in ('starting', 'running')]
+        for dl in dls:
+            dl.make_room(ROOM_RATE // len(dls) if on else 0)
 
     # ------------------------------------------------------------- the line's steady speed
 

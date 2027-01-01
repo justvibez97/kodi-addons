@@ -783,6 +783,8 @@ class Downloader(object):
         self.stall_timeout = stall_timeout
         self.write_stall_timeout = write_stall_timeout
         self.max_rate = max(0, int(max_rate or 0))     # bytes/s for the whole download; 0 = no limit
+        self._own_rate = self.max_rate                  # the user's own limit, while make_room() has a lower one
+        self.making_room = False
         self.log = log or (lambda msg: None)
 
         self.cond = threading.Condition(threading.Lock())
@@ -872,6 +874,12 @@ class Downloader(object):
     def stopping(self):
         return self._stop.is_set()
 
+    def make_room(self, rate):
+        """Hold the download to ``rate`` bytes/s for now, so others get their turn; 0: back to normal."""
+        own = self._own_rate
+        self.making_room = bool(rate) and (not own or rate < own)
+        self.max_rate = int(rate) if self.making_room else own
+
     def stats(self):
         with self.cond:
             buffered = sum(s.recv - s.start for s in self.segments)
@@ -882,7 +890,7 @@ class Downloader(object):
             live = max(0, self.connections - self.retired) if self.ranges else 1
             retrying = self.retrying
         eta = None
-        if size and speed > 0:
+        if size and speed > 0 and not self.making_room:     # the speed of the moment says nothing then
             eta = max(0, (size - have) / speed)
         return {
             'state': self.state, 'size': size, 'written': self.written, 'have': have,
@@ -901,6 +909,8 @@ class Downloader(object):
             return 'Waiting for the drive (writing at %.0f MB/s)' % (self._write_speed / MB)
         if self._note and time.time() - self._note[1] < 20:
             return self._note[0]
+        if self.making_room:
+            return 'Slower while you use the menus'
         return None
 
     def run(self):
@@ -1444,11 +1454,12 @@ class Downloader(object):
 
     def _throttle(self, n):
         """Hold the download to ``max_rate`` (all connections together)."""
-        if not self.max_rate:
+        rate = self.max_rate            # once: make_room() may change it meanwhile
+        if not rate:
             return
         with self._rate_lock:
             now = time.time()
-            self._rate_next = max(self._rate_next, now - 0.5) + n / float(self.max_rate)
+            self._rate_next = max(self._rate_next, now - 0.5) + n / float(rate)
             delay = self._rate_next - now
         if delay > 0 and self._stop.wait(delay):
             raise Stopped()

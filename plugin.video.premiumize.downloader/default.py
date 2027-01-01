@@ -3,6 +3,7 @@
 import http.client
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -20,6 +21,7 @@ from pmdl import client, common, discs, engine, playsafe, realdebrid, sources, s
 from pmdl.naming import parse  # noqa: E402
 from pmdl.api import ApiError, device_code, poll_device_token  # noqa: E402
 
+STARTED = time.time()
 HANDLE = int(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1].lstrip('-').isdigit() else -1
 ARGS = dict(urllib.parse.parse_qsl(sys.argv[2][1:])) if len(sys.argv) > 2 and sys.argv[2] else {}
 DIALOG = xbmcgui.Dialog()
@@ -72,7 +74,14 @@ def end(content='files', cache=False):
     xbmcplugin.endOfDirectory(HANDLE, cacheToDisc=cache)
 
 
+def log_failure(message):
+    """What went wrong, for the log: which menu, how long it took, the message (never a link)."""
+    common.log('"%s" failed after %.1f s: %s' % (ARGS.get('action') or 'main menu', time.time() - STARTED,
+                                                 re.sub(r'\w+://\S+', '<link>', str(message))))
+
+
 def fail_listing(message):
+    log_failure(message)
     DIALOG.notification(common.NAME, message, xbmcgui.NOTIFICATION_ERROR, 6000)
     xbmcplugin.endOfDirectory(HANDLE, succeeded=False)
 
@@ -2483,10 +2492,12 @@ def main():
         elif action == 'refreshrate':
             action_refreshrate()
     except client.ServiceDown as exc:
+        log_failure(exc)
         DIALOG.ok(common.NAME, str(exc))
         if action in ('play', 'playjob'):
             cancel_resolve()
     except ApiError as exc:
+        log_failure(exc)
         DIALOG.ok(common.NAME, str(exc))
         if action in ('play', 'playjob'):
             cancel_resolve()
