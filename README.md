@@ -43,6 +43,8 @@ settings and downloads carry over.
   under names Kodi picks up automatically.
 - **Keeps the device awake:** no screensaver and no sleep while something is downloading and Kodi is on
   the screen. After 10 minutes without a button press the screen goes black; any button brings it back.
+- **Menus stay quick:** downloads slow down to 5 MB/s while you use Kodi's menus, and go back to full
+  speed about 8 seconds later (not while a video plays; can be switched off).
 - **Survives restarts:** unfinished downloads resume where they stopped after Kodi restarts or the
   Shield reboots. Failed downloads retry on their own. Files are written in order, so a partial
   file is always valid up to the point it reached.
